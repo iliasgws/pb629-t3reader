@@ -21,6 +21,16 @@ When the reader is connected, the main screen shows the thread list:
 The icons are embedded in the binary as black PNGs rendered from Lucide
 (`icons/`). The SVG source and the PNG are both kept.
 
+## Settings
+
+Tap the gear icon on the thread screen. The panel has two parts:
+
+- **Connection**: server, gate secret state, T3 Connect state, and connection
+  status. Buttons: Test connection, Pair with link, T3 Connect machines.
+- **Machine**: machine name, environment id and server version.
+
+Refresh threads reloads the list. The arrow on the left returns to the list.
+
 ## App library icon
 
 The reader launcher does not read `icon.png` inside the app folder. It reads a

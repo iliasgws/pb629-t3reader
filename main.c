@@ -68,6 +68,7 @@ typedef enum {
     ST_DEVICE,
     ST_SIGNED_IN,
     ST_RELAY,
+    ST_SETTINGS,
     ST_ERROR
 } status_t;
 
@@ -123,7 +124,8 @@ static int drag_y = -1;
 
 enum {
     IC_SEARCH, IC_FOLDER, IC_PEN, IC_FUNNEL, IC_SETTINGS, IC_MONITOR,
-    IC_ALARM, IC_CHECK, IC_CHEV_D, IC_CHEV_R, IC_UNDO, IC_COUNT
+    IC_ALARM, IC_CHECK, IC_CHEV_D, IC_CHEV_R, IC_UNDO, IC_ARROW_LEFT,
+    IC_REFRESH, IC_COUNT
 };
 static ibitmap *icon_bmps[IC_COUNT];
 
@@ -1615,6 +1617,8 @@ static const char *status_text(void)
         return "Signed in";
     case ST_RELAY:
         return "T3 Connect machines";
+    case ST_SETTINGS:
+        return "Settings";
     case ST_ERROR:
         return "Problem";
     }
@@ -1623,9 +1627,55 @@ static const char *status_text(void)
 
 static void draw_button(int x, int y, int w, int h, const char *label)
 {
-    DrawRect(x, y, w, h, BLACK);
+    draw_round_rect(x, y, w, h, 10);
+    draw_centered(x, y, w, h, label, font_body, BLACK);
+}
+
+static void settings_row(int y, const char *label, const char *value)
+{
+    SetFont(font_small, DGRAY);
+    DrawTextRect(44, y, 140, 30, label, ALIGN_LEFT | VALIGN_TOP);
     SetFont(font_body, BLACK);
-    DrawTextRect(x, y, w, h, label, ALIGN_CENTER | VALIGN_MIDDLE);
+    char fit[300];
+    fit_text(value, 500, fit, sizeof(fit));
+    DrawTextRect(190, y, 520, 30, fit, ALIGN_LEFT | VALIGN_TOP);
+}
+
+static void draw_settings(void)
+{
+    int w = ScreenWidth();
+    ClearScreen();
+    draw_icon(IC_ARROW_LEFT, 24, 24, 40);
+    SetFont(font_title, BLACK);
+    DrawTextRect(84, 20, 400, 56, "Settings", ALIGN_LEFT | VALIGN_TOP);
+
+    SetFont(font_status, DGRAY);
+    DrawTextRect(30, 104, 400, 46, "Connection", ALIGN_LEFT | VALIGN_TOP);
+    draw_round_rect(24, 154, 710, 190, 12);
+    settings_row(174, "Server", app.base[0] ? app.base : "not set");
+    settings_row(218, "Gate", app.gate_value[0] ? "secret saved" : "not set");
+    settings_row(262, "T3 Connect",
+                 app.clerk_token[0] ? "signed in" : "not signed in");
+    settings_row(306, "Status",
+                 app.threads_loaded ? "Connected" : (app.token[0] ? "Ready" : "Not paired"));
+
+    draw_button(24, 380, 710, 64, "Test connection");
+    draw_button(24, 456, 710, 64, "Pair with link");
+    draw_button(24, 532, 710, 64,
+                app.clerk_token[0] ? "T3 Connect machines" : "T3 Connect sign-in");
+
+    SetFont(font_status, DGRAY);
+    DrawTextRect(30, 630, 400, 46, "Machine", ALIGN_LEFT | VALIGN_TOP);
+    draw_round_rect(24, 680, 710, 150, 12);
+    settings_row(700, "Machine", app.label[0] ? app.label : "unknown");
+    settings_row(744, "Environment",
+                 app.environment_id[0] ? app.environment_id : "unknown");
+    settings_row(788, "Version", app.version[0] ? app.version : "unknown");
+
+    draw_button(24, 870, 710, 64, "Refresh threads");
+    SetFont(font_small, DGRAY);
+    DrawTextRect(30, 960, w - 60, 26, "Home = exit", ALIGN_LEFT | VALIGN_TOP);
+    FullUpdate();
 }
 
 /* Keep the icon beside the config, so one installed folder has everything. */
@@ -1653,6 +1703,10 @@ static void load_icon(void)
 
 static void draw_all(void)
 {
+    if (app.status == ST_SETTINGS) {
+        draw_settings();
+        return;
+    }
     if (app.status == ST_CONNECTED && app.threads_loaded) {
         draw_threads();
         return;
@@ -1822,7 +1876,47 @@ static int inside(int x, int y, int rx, int ry, int rw, int rh)
 static void handle_touch(int x, int y)
 {
     int w = ScreenWidth();
+    if (app.status == ST_SETTINGS) {
+        if (inside(x, y, 24, 16, 70, 64)) {
+            app.status = app.threads_loaded ? ST_CONNECTED
+                        : app.token[0]     ? ST_READY
+                        : app.clerk_token[0] ? ST_SIGNED_IN
+                                             : ST_UNPAIRED;
+            redraw();
+            return;
+        }
+        if (inside(x, y, 24, 380, 710, 64)) {
+            redraw();
+            connect_now();
+            config_save();
+            redraw();
+            return;
+        }
+        if (inside(x, y, 24, 456, 710, 64)) {
+            open_pair_keyboard();
+            return;
+        }
+        if (inside(x, y, 24, 532, 710, 64)) {
+            if (app.clerk_token[0])
+                fetch_relay_envs();
+            else
+                start_device_login();
+            return;
+        }
+        if (inside(x, y, 24, 870, 710, 64)) {
+            fetch_threads();
+            app.status = ST_CONNECTED;
+            redraw();
+            return;
+        }
+        return;
+    }
     if (app.status == ST_CONNECTED && app.threads_loaded) {
+        if (inside(x, y, 680, 32, 36, 36)) {
+            app.status = ST_SETTINGS;
+            redraw();
+            return;
+        }
         for (int i = 0; i < 3; i++) {
             if (inside(x, y, 24, sec_y[i], 710, 54)) {
                 sec_open[i] = !sec_open[i];
@@ -1845,11 +1939,9 @@ static void handle_touch(int x, int y)
             return;
         }
         if (inside(x, y, 30, 858, w - 60, 64)) {
-            app.status = app.clerk_token[0] ? ST_SIGNED_IN : ST_UNPAIRED;
+            app.status = ST_SETTINGS;
             copy_text(app.message, sizeof(app.message),
-                      app.clerk_token[0]
-                          ? "Signed in to T3 Connect. The relay step comes next."
-                          : "No server yet. Pair the reader or sign in.");
+                      "Signed in to T3 Connect. The relay step comes next.");
             redraw();
             return;
         }
