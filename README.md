@@ -10,7 +10,8 @@ When the reader is connected, the main screen shows the thread list:
 - A top bar with the T3 icon, a search field, and folder, compose, refresh and
   settings icons from Lucide.
 - A Working section at the top with a dashed-circle icon, for threads that are
-  running now. Each working card shows the elapsed time.
+  running now. Each working card shows the elapsed time, and the time updates
+  every minute on its own.
 - Three more sections: Done, Snoozed and Settled, each with a count.
 - Thread cards with the project badge, project name, time, title, machine name,
   and Snooze and Settle actions.

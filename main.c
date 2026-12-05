@@ -1401,9 +1401,9 @@ static void elapsed_text(const char *iso, char *out, size_t size)
     if (d < 60)
         snprintf(out, size, "Working now");
     else if (d < 3600)
-        snprintf(out, size, "Working %ldm", d / 60);
+        snprintf(out, size, "Working for %ldm", d / 60);
     else
-        snprintf(out, size, "Working %ldh", d / 3600);
+        snprintf(out, size, "Working for %ldh", d / 3600);
 }
 
 static void draw_round_rect(int x, int y, int w, int h, int r)
@@ -1706,6 +1706,22 @@ static void refresh_threads(void)
     fetch_threads();
     app.status = ST_CONNECTED;
     redraw();
+}
+
+static void refresh_tick(void)
+{
+    SetWeakTimer("refreshtick", refresh_tick, 60000);
+    if (app.status != ST_CONNECTED || !app.threads_loaded)
+        return;
+    int working = 0;
+    for (int i = 0; i < thread_count; i++)
+        if (thread_matches(i) && threads[i].working)
+            working++;
+    if (!working)
+        return;
+    fetch_threads();
+    if (app.status == ST_CONNECTED)
+        redraw();
 }
 
 static int connect_now(void)
@@ -2219,6 +2235,7 @@ static int main_handler(int type, int par1, int par2)
         load_icon();
         load_icons();
         config_load();
+        SetWeakTimer("refreshtick", refresh_tick, 60000);
         pthread_t th;
         if (pthread_create(&th, NULL, setup_server, NULL) == 0)
             pthread_detach(th);
