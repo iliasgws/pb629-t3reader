@@ -73,6 +73,8 @@ typedef struct {
     char credential[1024];
     char token[1024];
     char clerk_token[4096];
+    char gate_name[64];
+    char gate_value[256];
     char user_code[32];
     char verify_uri[128];
     char label[128];
@@ -268,6 +270,11 @@ static int http_post_form(const char *url, const char *body, char *out)
     struct curl_slist *headers = NULL;
     headers = curl_slist_append(headers, "Content-Type: application/x-www-form-urlencoded");
     headers = curl_slist_append(headers, "Accept: application/json");
+    if (app.gate_name[0] && app.gate_value[0]) {
+        char gate[400];
+        snprintf(gate, sizeof(gate), "%s: %s", app.gate_name, app.gate_value);
+        headers = curl_slist_append(headers, gate);
+    }
 
     curl_easy_setopt(curl, CURLOPT_URL, url);
     curl_easy_setopt(curl, CURLOPT_POST, 1L);
@@ -298,6 +305,11 @@ static int http_get(const char *url, const char *bearer, char *out)
     out[0] = 0;
     struct curl_slist *headers = NULL;
     headers = curl_slist_append(headers, "Accept: application/json");
+    if (app.gate_name[0] && app.gate_value[0]) {
+        char gate[400];
+        snprintf(gate, sizeof(gate), "%s: %s", app.gate_name, app.gate_value);
+        headers = curl_slist_append(headers, gate);
+    }
     if (bearer && bearer[0]) {
         char line[1200];
         snprintf(line, sizeof(line), "Authorization: Bearer %s", bearer);
@@ -681,6 +693,8 @@ static void config_load(void)
     json_string(js, tokens, count, "token", app.token, sizeof(app.token));
     json_string(js, tokens, count, "clerk_token", app.clerk_token,
                 sizeof(app.clerk_token));
+    json_string(js, tokens, count, "gate_name", app.gate_name, sizeof(app.gate_name));
+    json_string(js, tokens, count, "gate_value", app.gate_value, sizeof(app.gate_value));
     json_string(js, tokens, count, "label", app.label, sizeof(app.label));
     json_string(js, tokens, count, "version", app.version, sizeof(app.version));
     json_string(js, tokens, count, "environment_id", app.environment_id,
@@ -721,7 +735,8 @@ static void config_save(void)
     FILE *f = fopen(tmp, "wb");
     if (!f)
         return;
-    char base[600], cred[2100], token[2100], clerk[8300], label[300], version[160], env[160];
+    char base[600], cred[2100], token[2100], clerk[8300], label[300], version[160], env[160],
+        gname[160], gvalue[600];
     json_escape(app.base, base, sizeof(base));
     json_escape(app.credential, cred, sizeof(cred));
     json_escape(app.token, token, sizeof(token));
@@ -729,18 +744,23 @@ static void config_save(void)
     json_escape(app.label, label, sizeof(label));
     json_escape(app.version, version, sizeof(version));
     json_escape(app.environment_id, env, sizeof(env));
+    json_escape(app.gate_name, gname, sizeof(gname));
+    json_escape(app.gate_value, gvalue, sizeof(gvalue));
     fprintf(f,
             "{\n"
             "  \"base\": \"%s\",\n"
             "  \"credential\": \"%s\",\n"
             "  \"token\": \"%s\",\n"
             "  \"clerk_token\": \"%s\",\n"
+            "  \"gate_name\": \"%s\",\n"
+            "  \"gate_value\": \"%s\",\n"
             "  \"label\": \"%s\",\n"
             "  \"version\": \"%s\",\n"
             "  \"environment_id\": \"%s\",\n"
             "  \"expires_in\": %d\n"
             "}\n",
-            base, cred, token, clerk, label, version, env, app.expires_in);
+            base, cred, token, clerk, gname, gvalue, label, version, env,
+            app.expires_in);
     fclose(f);
     rename(tmp, CONFIG);
 }
@@ -805,15 +825,35 @@ static int parse_pairing(const char *input, char *base, size_t base_size,
         return 0;
     }
     token += 6;
-    char *amp = strchr(token, '&');
-    if (amp)
-        *amp = 0;
-    decode_percent(token);
-    if (!token[0]) {
+    char tokenbuf[1200];
+    size_t tlen = strcspn(token, "&");
+    if (tlen >= sizeof(tokenbuf))
+        tlen = sizeof(tokenbuf) - 1;
+    memcpy(tokenbuf, token, tlen);
+    tokenbuf[tlen] = 0;
+    decode_percent(tokenbuf);
+    if (!tokenbuf[0]) {
         snprintf(err, err_size, "The token in the link is empty.");
         return 0;
     }
-    copy_text(credential, cred_size, token);
+    copy_text(credential, cred_size, tokenbuf);
+
+    /* Optional gate secret, written as &gate=... in the same link. */
+    char *gate = strstr(path, "gate=");
+    if (gate) {
+        gate += 5;
+        char gbuf[256];
+        size_t glen = strcspn(gate, "&");
+        if (glen >= sizeof(gbuf))
+            glen = sizeof(gbuf) - 1;
+        memcpy(gbuf, gate, glen);
+        gbuf[glen] = 0;
+        decode_percent(gbuf);
+        if (gbuf[0]) {
+            copy_text(app.gate_name, sizeof(app.gate_name), "X-T3-Gate");
+            copy_text(app.gate_value, sizeof(app.gate_value), gbuf);
+        }
+    }
     return 1;
 }
 

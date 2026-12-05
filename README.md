@@ -52,6 +52,20 @@ Then open **Apps** on the reader and tap `@t3reader`.
 4. Paste the pairing link and send it.
 5. The reader connects and shows **Connected**.
 
+### Through a public Nginx route
+
+The reader also works through a public HTTPS address. At home, Nginx Proxy
+Manager forwards `t3.oimcloud.myaddr.tools` to the T3 Code server on port 3773.
+
+The route asks for the header `X-T3-Gate`. Put the secret in the link itself:
+
+```text
+https://t3.oimcloud.myaddr.tools/pair#token=TOKEN&gate=SECRET
+```
+
+The app reads the secret, saves it, and sends the header on every request.
+Without the header, Nginx answers 403.
+
 ## Emulator note
 
 The emulated reader uses `10.0.2.15`, which the host cannot reach directly.
