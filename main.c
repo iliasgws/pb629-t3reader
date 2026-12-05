@@ -1371,7 +1371,7 @@ static int draw_section(const char *title, int count, int y, int open, int icon)
         tx = 58;
     }
     SetFont(font_status, DGRAY);
-    DrawTextRect(tx, y, 400, 46, title, ALIGN_LEFT | VALIGN_TOP);
+    DrawTextRect(tx, y, 400, 46, title, ALIGN_LEFT | VALIGN_MIDDLE);
     char buf[16];
     snprintf(buf, sizeof(buf), "%d", count);
     SetFont(font_body, DGRAY);
