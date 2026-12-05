@@ -38,6 +38,10 @@ change recipes, invariants and the validation loop. The documentation index is
 | ![Inline image](docs/screenshots/inline-image.png) | ![Image viewer](docs/screenshots/image-viewer.png) |
 | **Zoomed image** | **Auto refresh setting** |
 | ![Image zoom](docs/screenshots/image-zoom.png) | ![Refresh setting](docs/screenshots/refresh-setting.png) |
+| **Subagents** | **Subagent thread** |
+| ![Subagents](docs/screenshots/subagents.png) | ![Subagent thread](docs/screenshots/subagent-thread.png) |
+| **Waiting on a command** | **Settings with auto refresh** |
+| ![Waiting](docs/screenshots/shell-waiting.png) | ![Settings](docs/screenshots/settings-refresh.png) |
 
 | Working section | Project picker |
 |---|---|
@@ -88,6 +92,12 @@ The app also has its own icon in the reader's app library:
   Settle and project badge areas.
 - Show plans (including todo lists), questions and answers, attachment names
   and sizes, errors with Retry, and queued messages.
+- Show subagents as cards. Tap one to open its own thread. The child thread
+  uses the same view, including its Plan and todo-list blocks.
+- Show **Waiting on a command** or **Background command running** in the active
+  work group.
+- Send a best-effort completion notification when the app is open in the
+  background.
 - Show the run status and a Stop button near the composer.
 - Follow the reader's dark mode. One palette covers the whole app.
 - Show connection and machine details in Settings.
@@ -108,6 +118,10 @@ The app also has its own icon in the reader's app library:
 - Unarchive works for threads archived during the same app session. The
   archived-thread RPC did not answer for this paired token.
 - Stop was not pressed during the test because it would stop the test run.
+- The floating completion notification is best effort. The emulator has no
+  multitasking, so it cannot be tested there. The reader may suspend a
+  background app.
+- True streaming is not implemented. Auto refresh polls the transcript.
 - The T3 Connect relay can list machines but cannot open them. See
   [T3 Connect](#t3-connect).
 - Touch swipe scrolling is checked on the emulator, not on a physical device.

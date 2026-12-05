@@ -72,19 +72,19 @@ There is no unit-test suite. Validate with the loop below.
 The screen is 758 x 1024. Always check the top bar, the cards, the bottom of
 the list and the scrollbar.
 
-## Source map (main.c, about 6060 lines)
+## Source map (main.c, about 6380 lines)
 
 | Lines | Content |
 |---|---|
 | 1-310 | Includes, structs, palette macros, globals |
 | 311-860 | String, JSON, HTTP helpers and setup page |
-| 861-1294 | Config, pairing, auth, T3 Connect |
-| 1297-1518 | Shell fetch and thread/project parsing |
-| 1521-3559 | Transcript parse, work groups, attachments, assets |
-| 3562-5167 | Actions, hold, composer, icons, settings, auto refresh |
-| 5170-5519 | Drawing: work groups, cards, chat items, action sheet, image |
-| 5522-5911 | Keyboard, pairing/search callbacks, touch handling |
-| 5914-6064 | InkView event handler and `main` |
+| 861-1312 | Config, pairing, auth, T3 Connect |
+| 1315-1656 | Shell fetch and thread/project parsing |
+| 1659-3840 | Transcript, work groups, attachments, subagents, assets, watch |
+| 3843-5479 | Actions, hold, composer, icons, settings, auto refresh |
+| 5482-5831 | Drawing: work groups, cards, chat items, action sheet, image |
+| 5834-6223 | Keyboard, pairing/search callbacks, touch handling |
+| 6226-6379 | InkView event handler and `main` |
 
 Read only the range you need. Do not open the whole file for a small change.
 
@@ -259,6 +259,30 @@ message bubble. `open_attachment()` downloads the full image at up to 1400
 pixels. A double tap on the viewer toggles between fit and natural size.
 `LoadJPEG` needs brightness 64 and contrast 128. Zero made the image black.
 
+### Subagents
+
+A transcript `subagent` item becomes a card with the subagent title, its prompt
+or progress, and a result summary. The card stores `childThreadId`. A tap
+opens the child transcript by id, even when the normal shell hides idle
+subagents. The back arrow restores the parent thread and its visible window.
+The child transcript is parsed with the same code, so its `todo_list` items
+show as Plan blocks.
+
+### Waiting on a command
+
+A `command_execution` item with `status: running` sets `running`. The active
+work group summary becomes **Waiting on a command**, or **Background command
+running** for a monitor. The expanded command row shows `Running:` or
+`Background:` in full foreground text.
+
+### Completion notification
+
+There is no notification API in libinkview. A background watcher thread polls
+the shell every 5 seconds while the opened thread is working. When the run
+ends, it calls `Message()` only if `IsTaskActive()` is 0. A process without a
+screen makes `Message()` forward `REQ_MESSAGEBOX` to the task manager. If the
+firmware suspends the app, no notification arrives. Do not promise more.
+
 ### Add a Lucide icon
 
 1. Download the SVG from `https://lucide.dev/icons/<name>` into `icons/`.
@@ -332,6 +356,9 @@ circle, and cancel when the finger moves. Read
 - Keep the 1.5 second hold and its partial update.
 - Keep auto refresh as a poll. Do not describe it as a live stream.
 - Keep the last-five window and the Load older row.
+- Keep subagent cards tied to `childThreadId`. Do not add fake child threads.
+- The notification is best-effort. Do not claim it works when the OS suspends
+  the app.
 - Refresh the list after every thread command. Report the server error.
 - Do not commit `build/` or `apps/`.
 - Do not print secrets or tokens in logs or docs.
@@ -362,6 +389,11 @@ circle, and cancel when the finger moves. Read
   message joins the transcript after the current turn.
 - Auto refresh downloads the full transcript on each tick. It is not a live
   stream. A 5 second setting leaves little idle time on a slow network.
+- The emulator has no multitasking, so `IsTaskActive()` is always 1 and the
+  floating notification cannot be tested there. The in-app "Run finished."
+  line is the foreground path.
+- A background notification depends on the firmware keeping the app alive.
+  PocketBook can suspend a background app.
 - This account has no pending approval or `proposed_plan` item. The renderer
   and commands exist, but they were not exercised against real data.
 - No pending question existed during the test. Answered questions render; the

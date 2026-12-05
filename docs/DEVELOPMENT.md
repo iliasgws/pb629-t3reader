@@ -27,6 +27,8 @@ does not run an agent.
 14. Added plans, questions, attachments, retry, run status and Stop.
 15. Added mobile-style work groups, the last-five window, inline images,
     image zoom, auto refresh and the refresh setting.
+16. Added subagent cards, the waiting-command state and a best-effort
+    completion notification.
 
 ## Decisions
 
@@ -151,6 +153,20 @@ to six image thumbnails at 240 x 160 and shows them in the message. The full
 viewer downloads at up to 1400 pixels. `LoadJPEG` needs brightness 64 and
 contrast 128. A zero brightness produced a black image.
 
+### Subagents and waiting commands
+
+A `subagent` item becomes a card. A tap opens `childThreadId` directly, even
+when the shell hides idle subagents. The back arrow restores the parent view,
+including its visible window. A `command_execution` with status `running`
+makes the active group header read **Waiting on a command**. A monitor reads
+**Background command running**.
+
+The notification watcher polls the shell every 5 seconds while the open thread
+is working. When the run ends and `IsTaskActive()` is 0, it calls `Message()`.
+libinkview forwards a message from a process without a screen to the task
+manager as `REQ_MESSAGEBOX`. There is no notification API. If the firmware
+suspends the app, no notification arrives.
+
 ### One palette for dark mode
 
 The reader exposes `screen_mode_inverted` and `night_mode` in the InkView
@@ -232,6 +248,12 @@ The firmware restores `global.cfg` from `global.cfg.back` at boot. Set
 `screen_mode_inverted=1` in **both** files, then reboot. The system inverts its
 own screens. The app must invert its own palette to match. Without the reboot,
 the InkView in-memory config stays at the old value.
+
+### Keep the parent view when leaving a subagent
+
+Opening a subagent replaces the parent transcript. The back path saves the
+parent visible window and scroll, fetches the parent silently, and restores
+both. Do not reset the parent to the last five messages on return.
 
 ### Do not draw a second working row at the end
 
@@ -348,12 +370,10 @@ with the project title `No project` is a no-project thread.
 
 ## Next steps
 
-1. Add subagent rows and open the child thread.
-2. Show a running command or a waiting shell in the work group.
-3. Add a best-effort completion notification while the app is in the
-   background.
-4. Test a live approval and a pending question.
-5. Check swipe, hold and the scrollbar on a physical device.
+1. Test the background notification on a real reader with multitasking.
+2. Replace polling with the `subscribeThread` WebSocket stream.
+3. Test a live approval and a pending question.
+4. Check swipe, hold and the scrollbar on a physical device.
 
 ## Limits of the emulator
 

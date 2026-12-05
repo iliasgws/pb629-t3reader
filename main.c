@@ -189,6 +189,7 @@ typedef enum {
     CK_ERROR,
     CK_NOTICE,
     CK_REASONING,
+    CK_SUBAGENT,
     CK_PLAN,
     CK_APPROVAL,
     CK_QUESTION
@@ -215,7 +216,10 @@ typedef struct {
     char attach_id[120];
     char attach_name[128];
     char attach_mime[64];
+    char child_thread[120];
+    char subagent_title[120];
     ibitmap *thumb;
+    int subagent_working;
     int can_retry;
     int failed;
     int expanded;
@@ -223,7 +227,10 @@ typedef struct {
     int group_head;
     int group_count;
     int group_expanded;
+    int group_active;
     int skip;
+    int running;
+    int background;
     int height;
 } chat_item;
 
@@ -242,7 +249,8 @@ typedef enum {
     CZ_QUESTION_CUSTOM,
     CZ_RETRY,
     CZ_STOP,
-    CZ_ATTACHMENT
+    CZ_ATTACHMENT,
+    CZ_SUBAGENT
 } chat_zone_kind;
 
 typedef struct {
@@ -255,6 +263,9 @@ typedef struct {
     char attach_id[120];
     char attach_name[128];
     char attach_mime[64];
+    char child_thread[120];
+    char child_title[120];
+    int child_working;
 } chat_zone;
 
 static chat_zone chat_zones[48];
@@ -263,6 +274,10 @@ static int group_y[MAX_CHAT_ITEMS];
 static int group_h[MAX_CHAT_ITEMS];
 static int group_idx[MAX_CHAT_ITEMS];
 static int group_zone_count;
+static int thread_depth;
+static thread_row thread_parent;
+static int thread_parent_scroll;
+static int thread_parent_start;
 static ibitmap *attachment_bmp;
 static char attachment_title[200];
 static char attachment_error[220];
@@ -275,6 +290,8 @@ static char chat_status[240];
 static char active_run_id[200];
 static char parse_start_iso[32];
 static char parse_end_iso[32];
+static volatile int watch_gen;
+static volatile int notify_pending;
 static char pending_question_id[80];
 static char pending_request_id[80];
 static int chat_visible_start;
@@ -350,6 +367,7 @@ static void draw_button(int x, int y, int w, int h, const char *label);
 static void fetch_archived(void);
 static void load_thumbnails(void);
 static void thread_refresh_tick(void);
+static void fetch_threads(void);
 static int inside(int x, int y, int rx, int ry, int rw, int rh);
 static void toast_tick(void);
 
@@ -1385,6 +1403,126 @@ static int tok_str(const char *js, jsmntok_t *t, char *out, size_t size)
     return 1;
 }
 
+typedef struct {
+    int gen;
+    char id[80];
+    char title[160];
+} watch_job;
+
+static int fetch_thread_working(const char *thread_id)
+{
+    if (!app.base[0] || !app.token[0] || !thread_id[0])
+        return -1;
+    char url[520];
+    snprintf(url, sizeof(url),
+             "%s/api/orchestration/shell?omitIdleSubagents=1&omitOlderSettled=1",
+             app.base);
+    const size_t cap = 700000;
+    char *body = (char *)malloc(cap);
+    jsmntok_t *t = (jsmntok_t *)malloc(sizeof(jsmntok_t) * 32768);
+    if (!body || !t) {
+        free(body);
+        free(t);
+        return -1;
+    }
+    int code = http_get_shell(url, body, cap);
+    if (code != 200) {
+        free(body);
+        free(t);
+        return -1;
+    }
+    jsmn_parser parser;
+    jsmn_init(&parser);
+    int n = jsmn_parse(&parser, body, strlen(body), t, 32768);
+    if (n < 1) {
+        free(body);
+        free(t);
+        return -1;
+    }
+    int working = -1;
+    jsmntok_t *ta = top_key(body, t, n, "threads");
+    if (ta && ta->type == JSMN_ARRAY) {
+        int ai = (int)(ta - t);
+        for (int i = ai + 1; i < n && t[i].start < ta->end; i++) {
+            if (t[i].parent != ai || t[i].type != JSMN_OBJECT)
+                continue;
+            char id[80] = "";
+            tok_str(body, obj_get(body, t, n, i, "id"), id, sizeof(id));
+            if (strcmp(id, thread_id) != 0)
+                continue;
+            char st[32] = "", ar[32] = "";
+            tok_str(body, obj_get(body, t, n, i, "status"), st, sizeof(st));
+            tok_str(body, obj_get(body, t, n, i, "activityRunStatus"), ar, sizeof(ar));
+            working = strcmp(st, "running") == 0 || strcmp(ar, "running") == 0;
+            break;
+        }
+    }
+    free(body);
+    free(t);
+    return working;
+}
+
+static void *notify_watch_thread(void *arg)
+{
+    watch_job *job = (watch_job *)arg;
+    for (int i = 0; i < 720; i++) {
+        sleep(5);
+        if (job->gen != watch_gen)
+            break;
+        int w = fetch_thread_working(job->id);
+        if (w < 0)
+            continue;
+        if (w == 0) {
+            if (IsTaskActive()) {
+                notify_pending = 1;
+            } else {
+                char text[240];
+                snprintf(text, sizeof(text), "Thread finished: %s",
+                         job->title[0] ? job->title : "T3 Code");
+                Message(ICON_INFORMATION, "T3 Code", text, 4000);
+            }
+            break;
+        }
+    }
+    free(job);
+    return NULL;
+}
+
+static void start_watch(void)
+{
+    if (!cur_valid || !cur_thread.working)
+        return;
+    watch_gen++;
+    watch_job *job = (watch_job *)calloc(1, sizeof(watch_job));
+    if (!job)
+        return;
+    job->gen = watch_gen;
+    copy_text(job->id, sizeof(job->id), cur_thread.id);
+    copy_text(job->title, sizeof(job->title), cur_thread.title);
+    pthread_t th;
+    if (pthread_create(&th, NULL, notify_watch_thread, job) == 0)
+        pthread_detach(th);
+    else
+        free(job);
+}
+
+static void notify_poll(void)
+{
+    SetWeakTimer("notifypoll", notify_poll, 500);
+    if (!notify_pending)
+        return;
+    notify_pending = 0;
+    if (app.status == ST_THREAD) {
+        copy_text(chat_status, sizeof(chat_status), "Run finished.");
+        redraw();
+    } else if (app.status == ST_CONNECTED && app.threads_loaded) {
+        copy_text(list_toast, sizeof(list_toast), "A T3 Code run finished.");
+        list_toast_error = 0;
+        fetch_threads();
+        redraw();
+    }
+}
+
 static void rel_time(const char *iso, char *out, size_t size)
 {
     out[0] = 0;
@@ -1794,6 +1932,9 @@ static void chat_measure_item(chat_item *item)
     } else if (item->kind == CK_ASSISTANT) {
         int h = text_height(item->text, font_body, 660, 30);
         item->height = 24 + h + extra + thumb_h + 8;
+    } else if (item->kind == CK_SUBAGENT) {
+        int h = text_height(item->text, font_body, 630, 28);
+        item->height = 34 + h + (item->detail && item->detail[0] ? 24 : 0) + 12;
     } else if (item->kind == CK_PLAN) {
         int h = text_height(item->text, font_body, 650, 30);
         item->height = 34 + h + 10;
@@ -1886,6 +2027,7 @@ static void build_work_groups(void)
         time_t a = iso_time(head->start_iso);
         time_t b = iso_time(last->end_iso);
         int working = (start + count == chat_count) && cur_valid && cur_thread.working;
+        head->group_active = working;
         if (working)
             b = time(NULL);
         char dur[32] = "";
@@ -1899,6 +2041,18 @@ static void build_work_groups(void)
                      tools + files, tools + files == 1 ? "" : "s");
         else
             copy_text(head->group_summary, sizeof(head->group_summary), "Thinking");
+        if (working) {
+            int run_idx = -1;
+            for (int j = start; j < start + count; j++)
+                if (chat_items[j].kind == CK_TOOL && chat_items[j].running)
+                    run_idx = j;
+            if (run_idx >= 0) {
+                copy_text(head->group_summary, sizeof(head->group_summary),
+                          chat_items[run_idx].background ? "Background command running"
+                                                         : "Waiting on a command");
+                head->group_active = 1;
+            }
+        }
         int h = 36;
         if (head->group_expanded) {
             for (int j = start; j < start + count; j++)
@@ -2108,6 +2262,23 @@ static void chat_item_attachment(const char *js, jsmntok_t *t, int n, int obj,
     }
 }
 
+static char *subagent_detail(const char *result, const char *progress)
+{
+    const char *src = result;
+    if (src && strncmp(src, "<background-result", 18) == 0) {
+        char *gt = strchr(src, '>');
+        if (gt)
+            src = gt + 1;
+        while (*src == '\n' || *src == '\r' || *src == ' ')
+            src++;
+    }
+    if (src && src[0])
+        return first_line(src);
+    if (progress && progress[0])
+        return first_line(progress);
+    return NULL;
+}
+
 static void parse_chat_item(const char *js, jsmntok_t *t, int n, int obj)
 {
     jsmntok_t *ty = obj_get(js, t, n, obj, "type");
@@ -2185,7 +2356,18 @@ static void parse_chat_item(const char *js, jsmntok_t *t, int n, int obj)
         char *detail = NULL;
         if (failed)
             detail = first_line(tok_unescape(js, obj_get(js, t, n, obj, "output")));
+        char status[24] = "";
+        tok_str(js, obj_get(js, t, n, obj, "status"), status, sizeof(status));
+        jsmntok_t *mon = obj_get(js, t, n, obj, "monitor");
+        int background = mon && mon->type == JSMN_PRIMITIVE &&
+                         (mon->end - mon->start) == 4 &&
+                         strncmp(js + mon->start, "true", 4) == 0;
+        int before = chat_count;
         chat_add(CK_TOOL, label, detail, time, failed);
+        if (chat_count > before) {
+            chat_items[before].running = strcmp(status, "running") == 0;
+            chat_items[before].background = background;
+        }
         return;
     }
 
@@ -2464,6 +2646,48 @@ static void parse_chat_item(const char *js, jsmntok_t *t, int n, int obj)
                 }
             }
         }
+        return;
+    }
+
+    if (strcmp(type, "subagent") == 0) {
+        char *title = tok_unescape(js, obj_get(js, t, n, obj, "title"));
+        char *prompt = tok_unescape(js, obj_get(js, t, n, obj, "prompt"));
+        char *progress = tok_unescape(js, obj_get(js, t, n, obj, "progress"));
+        char *result = tok_unescape(js, obj_get(js, t, n, obj, "result"));
+        char *label = NULL;
+        if (title && title[0]) {
+            label = title;
+            title = NULL;
+        } else if (prompt && prompt[0]) {
+            label = first_line(prompt);
+        } else if (progress && progress[0]) {
+            label = first_line(progress);
+        } else {
+            label = strdup("Subagent");
+        }
+        char *detail = subagent_detail(result, progress);
+        if (detail)
+            clean_markdown(detail);
+        if (label)
+            clean_markdown(label);
+        char labelbuf[120] = "";
+        if (label)
+            copy_text(labelbuf, sizeof(labelbuf), label);
+        int before = chat_count;
+        chat_add(CK_SUBAGENT, label, detail, time, 0);
+        if (chat_count > before) {
+            chat_item *it = &chat_items[before];
+            tok_str(js, obj_get(js, t, n, obj, "childThreadId"), it->child_thread,
+                    sizeof(it->child_thread));
+            copy_text(it->subagent_title, sizeof(it->subagent_title), labelbuf);
+            char status[32] = "";
+            tok_str(js, obj_get(js, t, n, obj, "status"), status, sizeof(status));
+            it->subagent_working = strcmp(status, "running") == 0;
+        }
+        free(title);
+        free(prompt);
+        free(progress);
+        free(result);
         return;
     }
 
@@ -3476,6 +3700,8 @@ static int ws_dispatch_message(const char *thread_id, const char *text, char *me
 
 static void close_thread(void)
 {
+    thread_depth = 0;
+    watch_gen++;
     chat_clear();
     chat_error[0] = 0;
     chat_status[0] = 0;
@@ -3485,18 +3711,73 @@ static void close_thread(void)
     redraw();
 }
 
+static void open_subagent_thread(const char *id, const char *title, int working)
+{
+    if (!id || !id[0])
+        return;
+    thread_parent = cur_thread;
+    thread_parent_scroll = chat_scroll;
+    thread_parent_start = chat_visible_start;
+    thread_depth = 1;
+    memset(&cur_thread, 0, sizeof(cur_thread));
+    copy_text(cur_thread.id, sizeof(cur_thread.id), id);
+    copy_text(cur_thread.title, sizeof(cur_thread.title),
+              title && title[0] ? title : "Subagent");
+    copy_text(cur_thread.project, sizeof(cur_thread.project), "Subagent");
+    copy_text(cur_thread.machine, sizeof(cur_thread.machine),
+              app.label[0] ? app.label : "server");
+    cur_thread.working = working;
+    cur_valid = 1;
+    watch_gen++;
+    chat_visible_start = 0;
+    chat_reset_view = 1;
+    chat_scroll = 0;
+    app.status = ST_THREAD;
+    fetch_transcript(cur_thread.id);
+    start_watch();
+}
+
+static void thread_go_back(void)
+{
+    if (thread_depth > 0) {
+        int scroll = thread_parent_scroll;
+        int start = thread_parent_start;
+        watch_gen++;
+        cur_thread = thread_parent;
+        thread_depth = 0;
+        chat_reset_view = 0;
+        chat_visible_start = start;
+        chat_silent_refresh = 1;
+        fetch_transcript(cur_thread.id);
+        chat_silent_refresh = 0;
+        chat_scroll = scroll;
+        int max = chat_max_scroll();
+        if (chat_scroll > max)
+            chat_scroll = max;
+        if (chat_scroll < 0)
+            chat_scroll = 0;
+        start_watch();
+        redraw();
+        return;
+    }
+    close_thread();
+}
+
 static void open_thread(int index)
 {
     if (index < 0 || index >= thread_count)
         return;
+    watch_gen++;
     cur_thread = threads[index];
     cur_valid = 1;
+    thread_depth = 0;
     list_scroll_saved = scroll_y;
     chat_scroll = 0;
     chat_visible_start = 0;
     chat_reset_view = 1;
     app.status = ST_THREAD;
     fetch_transcript(cur_thread.id);
+    start_watch();
 }
 
 static void composer_done(char *text)
@@ -4346,10 +4627,16 @@ static void draw_chat_content(chat_item *item, int y)
         return;
     }
     if (item->kind == CK_TOOL) {
-        draw_icon(IC_TERMINAL, 30, y + 6, 22);
-        SetFont(font_small, COL_2);
+        draw_icon_soft(item->running ? IC_CIRCLE_DASHED : IC_TERMINAL, 30, y + 6, 22);
+        SetFont(font_small, item->running ? COL_FG : COL_2);
         char fit[400];
-        fit_text(item->text, 620, fit, sizeof(fit));
+        char runlabel[440];
+        if (item->running)
+            snprintf(runlabel, sizeof(runlabel), "%s %s",
+                     item->background ? "Background:" : "Running:", item->text);
+        else
+            copy_text(runlabel, sizeof(runlabel), item->text);
+        fit_text(runlabel, 620, fit, sizeof(fit));
         DrawTextRect(60, y + 4, 650, 26, fit, ALIGN_LEFT | VALIGN_TOP);
         if (item->failed && item->detail) {
             SetFont(font_small, COL_2);
@@ -4382,6 +4669,32 @@ static void draw_chat_content(chat_item *item, int y)
             int by = y + 38 + th + 8;
             draw_button(76, by, 160, 40, "Retry");
             add_chat_zone(CZ_RETRY, 76, by, 160, 40, NULL, NULL, NULL, item->run_id);
+        }
+        return;
+    }
+    if (item->kind == CK_SUBAGENT) {
+        draw_round_rect(24, y, 710, item->height, 12);
+        draw_icon(item->subagent_working ? IC_CIRCLE_DASHED : IC_HELP, 40, y + 10, 26);
+        SetFont(font_small, COL_2);
+        DrawTextRect(76, y + 8, 600, 22,
+                     item->subagent_working ? "Subagent · running" : "Subagent",
+                     ALIGN_LEFT | VALIGN_TOP);
+        draw_wrapped(item->text, font_body, COL_FG, 76, y + 32, 630, 28,
+                     y + item->height - 8);
+        int th = text_height(item->text, font_body, 630, 28);
+        if (item->detail && item->detail[0]) {
+            SetFont(font_small, COL_2);
+            char dfit[240];
+            fit_text(item->detail, 600, dfit, sizeof(dfit));
+            DrawTextRect(76, y + 32 + th, 600, 22, dfit, ALIGN_LEFT | VALIGN_TOP);
+        }
+        if (item->child_thread[0]) {
+            draw_icon_soft(IC_CHEV_R, 704, y + 10, 22);
+            add_chat_zone(CZ_SUBAGENT, 24, y, 710, item->height, NULL, NULL, NULL, NULL);
+            chat_zone *z = &chat_zones[chat_zone_count - 1];
+            copy_text(z->child_thread, sizeof(z->child_thread), item->child_thread);
+            copy_text(z->child_title, sizeof(z->child_title), item->subagent_title);
+            z->child_working = item->subagent_working;
         }
         return;
     }
@@ -4470,8 +4783,7 @@ static void draw_chat_item(chat_item *item, int y)
         return;
     if (item->group_head) {
         int head = (int)(item - chat_items);
-        int working = strncmp(item->group_summary, "Working", 7) == 0;
-        draw_icon_soft(working ? IC_CIRCLE_DASHED : IC_CLOCK, 30, y + 7, 22);
+        draw_icon_soft(item->group_active ? IC_CIRCLE_DASHED : IC_CLOCK, 30, y + 7, 22);
         SetFont(font_small, COL_2);
         char fit[120];
         fit_text(item->group_summary, 610, fit, sizeof(fit));
@@ -5657,7 +5969,7 @@ static void handle_touch(int x, int y)
     }
     if (app.status == ST_THREAD) {
         if (inside(x, y, 16, 16, 70, 64)) {
-            close_thread();
+            thread_go_back();
             return;
         }
         if (inside(x, y, 680, 20, 60, 60)) {
@@ -5701,6 +6013,8 @@ static void handle_touch(int x, int y)
                 thread_stop();
             else if (z->kind == CZ_ATTACHMENT)
                 open_attachment(z->attach_id, z->attach_name, z->attach_mime);
+            else if (z->kind == CZ_SUBAGENT)
+                open_subagent_thread(z->child_thread, z->child_title, z->child_working);
             return;
         }
         if (load_more_visible && inside(x, y, 24, load_more_y, 710, 32)) {
@@ -5927,6 +6241,7 @@ static int main_handler(int type, int par1, int par2)
         config_load();
         SetWeakTimer("refreshtick", refresh_tick, 60000);
         SetWeakTimer("threadrefresh", thread_refresh_tick, app.refresh_ms > 0 ? app.refresh_ms : 5000);
+        SetWeakTimer("notifypoll", notify_poll, 500);
         pthread_t th;
         if (pthread_create(&th, NULL, setup_server, NULL) == 0)
             pthread_detach(th);
