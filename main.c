@@ -278,6 +278,7 @@ static int thread_depth;
 static thread_row thread_parent;
 static int thread_parent_scroll;
 static int thread_parent_start;
+static int thread_parent_latest;
 static ibitmap *attachment_bmp;
 static char attachment_title[200];
 static char attachment_error[220];
@@ -295,6 +296,7 @@ static volatile int notify_pending;
 static char pending_question_id[80];
 static char pending_request_id[80];
 static int chat_visible_start;
+static int chat_latest_window;
 static int chat_reset_view;
 static int chat_silent_refresh;
 static int load_more_y;
@@ -2899,6 +2901,7 @@ static void fetch_transcript(const char *thread_id)
             }
         }
         chat_visible_start = start;
+        chat_latest_window = 1;
         chat_reset_view = 0;
     } else {
         chat_visible_start = old_start;
@@ -3718,6 +3721,7 @@ static void open_subagent_thread(const char *id, const char *title, int working)
     thread_parent = cur_thread;
     thread_parent_scroll = chat_scroll;
     thread_parent_start = chat_visible_start;
+    thread_parent_latest = chat_latest_window;
     thread_depth = 1;
     memset(&cur_thread, 0, sizeof(cur_thread));
     copy_text(cur_thread.id, sizeof(cur_thread.id), id);
@@ -3747,6 +3751,7 @@ static void thread_go_back(void)
         thread_depth = 0;
         chat_reset_view = 0;
         chat_visible_start = start;
+        chat_latest_window = thread_parent_latest;
         chat_silent_refresh = 1;
         fetch_transcript(cur_thread.id);
         chat_silent_refresh = 0;
@@ -3774,6 +3779,7 @@ static void open_thread(int index)
     list_scroll_saved = scroll_y;
     chat_scroll = 0;
     chat_visible_start = 0;
+    chat_latest_window = 1;
     chat_reset_view = 1;
     app.status = ST_THREAD;
     fetch_transcript(cur_thread.id);
@@ -5401,7 +5407,7 @@ static void thread_refresh_tick(void)
     if (chat_sending || hold_active || chat_state == 0 || chat_state == 2)
         return;
     int was_bottom = chat_scroll >= chat_max_scroll() - 8;
-    if (was_bottom)
+    if (was_bottom && chat_latest_window)
         chat_reset_view = 1;
     chat_silent_refresh = 1;
     fetch_transcript(cur_thread.id);
@@ -6019,6 +6025,7 @@ static void handle_touch(int x, int y)
         }
         if (load_more_visible && inside(x, y, 24, load_more_y, 710, 32)) {
             chat_visible_start = chat_visible_start > 10 ? chat_visible_start - 10 : 0;
+            chat_latest_window = 0;
             chat_recalc();
             chat_scroll = 0;
             redraw();

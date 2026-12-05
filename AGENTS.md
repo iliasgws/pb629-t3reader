@@ -250,6 +250,8 @@ The default is 5000 ms. The range is 100 to 600000 ms. `thread_refresh_tick()`
 re-arms itself with the current value and fetches the transcript only while
 the thread is working. A silent fetch keeps the old screen until the new one
 is parsed. It pins to the bottom only when the user was already there.
+**Load older messages** clears `chat_latest_window`; auto refresh must not
+reset an older window back to the newest five.
 
 ### Inline images and zoom
 
