@@ -64,6 +64,7 @@ typedef enum {
     ST_CONNECTED,
     ST_DEVICE,
     ST_SIGNED_IN,
+    ST_RELAY,
     ST_ERROR
 } status_t;
 
@@ -98,6 +99,15 @@ static char g_link[1600];
 static volatile int g_device_state; /* 0 idle, 1 signed in, 2 failed */
 static char g_device_token[4096];
 static char g_device_error[256];
+
+#define RELAY_URL "https://relay.t3.codes"
+#define MAX_ENVS 6
+static int relay_count;
+static struct {
+    char label[64];
+    char base[192];
+    char id[64];
+} relay_envs[MAX_ENVS];
 
 static void pairing_done(char *text);
 static void redraw(void);
@@ -222,6 +232,19 @@ static int json_int(const char *js, jsmntok_t *tokens, int count,
     memcpy(buf, js + tok->start, len);
     buf[len] = 0;
     return atoi(buf);
+}
+
+static void json_token_text(const char *js, jsmntok_t *tok, char *out, size_t size)
+{
+    if (!tok || tok->type != JSMN_STRING) {
+        copy_text(out, size, "");
+        return;
+    }
+    int len = tok->end - tok->start;
+    if (len > (int)size - 1)
+        len = (int)size - 1;
+    memcpy(out, js + tok->start, len);
+    out[len] = 0;
 }
 
 static int json_parse(char *body, jsmntok_t *tokens)
@@ -872,23 +895,101 @@ static int check_session(void)
     snprintf(url, sizeof(url), "%s/api/auth/session", app.base);
     static char out[MAX_BODY];
     int code = http_get(url, app.token, out);
-    if (code != 200) {
-        if (code == 401 || code == 403)
-            set_error("The server rejected the token. Pair again.", code);
-        else
-            set_error("Could not read the session.", code);
+    if (code <= 0) {
+        set_error("No network to the server.", code);
+        return -1;
+    }
+    if (code == 401 || code == 403) {
+        set_error("The server rejected the saved token.", code);
         return 0;
+    }
+    if (code != 200) {
+        set_error("Could not read the session.", code);
+        return -1;
     }
     jsmntok_t tokens[MAX_TOKENS];
     int count = json_parse(out, tokens);
     if (count < 1) {
         set_error("The session reply was not JSON.", code);
-        return 0;
+        return -1;
     }
     app.status = ST_CONNECTED;
     copy_text(app.message, sizeof(app.message),
               "Paired and signed in. The server accepts this device.");
     return 1;
+}
+
+static int ensure_network(void)
+{
+    return NetConnectSilent(NULL) == NET_OK;
+}
+
+static void fetch_relay_envs(void)
+{
+    if (!app.clerk_token[0]) {
+        set_error("Sign in to T3 Connect first.", 0);
+        redraw();
+        return;
+    }
+    if (!ensure_network()) {
+        set_error("No network. Connect the reader to Wi-Fi first.", 0);
+        redraw();
+        return;
+    }
+    app.status = ST_BUSY;
+    copy_text(app.message, sizeof(app.message),
+              "Reading your linked machines from T3 Connect...");
+    redraw();
+
+    char url[160];
+    snprintf(url, sizeof(url), "%s/v1/environments", RELAY_URL);
+    static char out[MAX_BODY];
+    int code = http_get(url, app.clerk_token, out);
+    if (code != 200) {
+        set_error("Could not read the T3 Connect machine list.", code);
+        redraw();
+        return;
+    }
+    jsmntok_t tokens[MAX_TOKENS];
+    int count = json_parse(out, tokens);
+    if (count < 1) {
+        set_error("T3 Connect returned bad JSON.", code);
+        redraw();
+        return;
+    }
+
+    relay_count = 0;
+    for (int i = 0; i < count && relay_count < MAX_ENVS; i++) {
+        if (tokens[i].type != JSMN_STRING || !token_eq(out, &tokens[i], "label"))
+            continue;
+        if (i + 1 >= count || tokens[i + 1].type != JSMN_STRING)
+            continue;
+        int r = relay_count;
+        relay_envs[r].label[0] = 0;
+        relay_envs[r].base[0] = 0;
+        relay_envs[r].id[0] = 0;
+        json_token_text(out, &tokens[i + 1], relay_envs[r].label,
+                        sizeof(relay_envs[r].label));
+        for (int j = i + 2; j < count; j++) {
+            if (tokens[j].type == JSMN_STRING && token_eq(out, &tokens[j], "label"))
+                break;
+            if (tokens[j].type != JSMN_STRING)
+                continue;
+            if (j + 1 < count && token_eq(out, &tokens[j], "httpBaseUrl"))
+                json_token_text(out, &tokens[j + 1], relay_envs[r].base,
+                                sizeof(relay_envs[r].base));
+            if (j + 1 < count && token_eq(out, &tokens[j], "environmentId"))
+                json_token_text(out, &tokens[j + 1], relay_envs[r].id,
+                                sizeof(relay_envs[r].id));
+        }
+        relay_count++;
+    }
+
+    app.status = ST_RELAY;
+    copy_text(app.message, sizeof(app.message),
+              relay_count > 0 ? "Machines linked to your T3 Connect account."
+                              : "No linked machines were found.");
+    redraw();
 }
 
 static int connect_now(void)
@@ -899,6 +1000,10 @@ static int connect_now(void)
     }
     app.status = ST_BUSY;
     copy_text(app.message, sizeof(app.message), "Contacting the server...");
+    if (!ensure_network()) {
+        set_error("No network. Connect the reader to Wi-Fi first.", 0);
+        return 0;
+    }
 
     /* Use the saved access token. The one-time pairing token expires fast. */
     if (!app.token[0]) {
@@ -911,8 +1016,11 @@ static int connect_now(void)
     }
 
     fetch_descriptor();
-    if (check_session())
+    int session = check_session();
+    if (session == 1)
         return 1;
+    if (session < 0)
+        return 0;
 
     /* The saved access token was rejected. Try the pairing token once. */
     if (app.credential[0]) {
@@ -920,7 +1028,7 @@ static int connect_now(void)
                   "Saved token rejected. Trying the pairing token...");
         if (exchange_token()) {
             fetch_descriptor();
-            if (check_session())
+            if (check_session() == 1)
                 return 1;
         }
     }
@@ -947,6 +1055,8 @@ static const char *status_text(void)
         return "T3 Connect sign-in";
     case ST_SIGNED_IN:
         return "Signed in";
+    case ST_RELAY:
+        return "T3 Connect machines";
     case ST_ERROR:
         return "Problem";
     }
@@ -1000,7 +1110,20 @@ static void draw_all(void)
     snprintf(status, sizeof(status), "%s", app.message);
     DrawTextRect(30, 204, w - 60, 92, status, ALIGN_LEFT | VALIGN_TOP);
 
-    if (app.status == ST_DEVICE) {
+    if (app.status == ST_RELAY) {
+        int ry = 300;
+        for (int i = 0; i < relay_count && ry < 700; i++) {
+            SetFont(font_body, BLACK);
+            DrawTextRect(30, ry, w - 60, 30,
+                         relay_envs[i].label[0] ? relay_envs[i].label : "(no name)",
+                         ALIGN_LEFT | VALIGN_TOP);
+            SetFont(font_small, DGRAY);
+            DrawTextRect(30, ry + 30, w - 60, 24,
+                         relay_envs[i].base[0] ? relay_envs[i].base : "(no address)",
+                         ALIGN_LEFT | VALIGN_TOP);
+            ry += 78;
+        }
+    } else if (app.status == ST_DEVICE) {
         /* Device-code sign-in screen. */
         SetFont(font_small, DGRAY);
         DrawTextRect(30, 300, w - 60, 24, "Open this address on your phone:",
@@ -1064,10 +1187,18 @@ static void draw_all(void)
     }
 
     /* Buttons */
-    draw_button(30, 776, w - 60, 64,
-                app.status == ST_DEVICE ? "Start a new code" : "T3 Connect sign-in");
-    draw_button(30, 858, 330, 64, "Pair with link");
-    draw_button(398, 858, 330, 64, "Test connection");
+    if (app.status == ST_RELAY) {
+        draw_button(30, 776, w - 60, 64, "Refresh list");
+        draw_button(30, 858, w - 60, 64, "Back");
+    } else {
+        draw_button(30, 776, w - 60, 64,
+                    app.status == ST_DEVICE
+                        ? "Start a new code"
+                        : (app.clerk_token[0] ? "T3 Connect machines"
+                                             : "T3 Connect sign-in"));
+        draw_button(30, 858, 330, 64, "Pair with link");
+        draw_button(398, 858, 330, 64, "Test connection");
+    }
 
     /* Footer */
     SetFont(font_small, DGRAY);
@@ -1129,10 +1260,29 @@ static int inside(int x, int y, int rx, int ry, int rw, int rh)
 static void handle_touch(int x, int y)
 {
     int w = ScreenWidth();
+    if (app.status == ST_RELAY) {
+        if (inside(x, y, 30, 776, w - 60, 64)) {
+            fetch_relay_envs();
+            return;
+        }
+        if (inside(x, y, 30, 858, w - 60, 64)) {
+            app.status = app.clerk_token[0] ? ST_SIGNED_IN : ST_UNPAIRED;
+            copy_text(app.message, sizeof(app.message),
+                      app.clerk_token[0]
+                          ? "Signed in to T3 Connect. The relay step comes next."
+                          : "No server yet. Pair the reader or sign in.");
+            redraw();
+            return;
+        }
+        return;
+    }
     if (inside(x, y, 30, 776, w - 60, 64)) {
         if (app.status == ST_BUSY)
             return;
-        start_device_login();
+        if (app.status == ST_DEVICE || !app.clerk_token[0])
+            start_device_login();
+        else
+            fetch_relay_envs();
         return;
     }
     if (inside(x, y, 30, 858, 330, 64)) {

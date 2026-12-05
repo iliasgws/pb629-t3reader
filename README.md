@@ -14,13 +14,17 @@ the reader with a T3 Code server and proves the session works.
 - Signs in to **T3 Connect** with a device code. The screen shows a code and
   `https://accounts.t3.codes/device`. You approve it on a phone or computer.
   The app then keeps a Clerk session token.
+- Lists the machines linked to your T3 Connect account, with their relay
+  addresses.
+- Turns the reader's Wi-Fi on when it needs the network.
 
 ## What it does not do yet
 
 - It does not list threads or messages.
 - It does not start agents or send prompts.
-- The T3 Connect sign-in stops after the Clerk token. The relay exchange
-  (DPoP key and `relay.t3.codes`) is not built yet.
+- The relay machine list is read-only. Connecting to a machine through the
+  relay needs a DPoP key and the `/v1/environments/:id/connect` call, which is
+  not built yet.
 
 ## Build
 
