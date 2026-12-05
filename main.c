@@ -88,6 +88,7 @@ static ifont *font_body;
 static ifont *font_small;
 static ifont *font_status;
 static ibitmap *icon;
+static int boot_checked;
 
 /* The setup page runs on a background thread and hands one link to the UI. */
 static volatile int g_link_ready;
@@ -898,10 +899,33 @@ static int connect_now(void)
     }
     app.status = ST_BUSY;
     copy_text(app.message, sizeof(app.message), "Contacting the server...");
-    if (!exchange_token())
-        return 0;
+
+    /* Use the saved access token. The one-time pairing token expires fast. */
+    if (!app.token[0]) {
+        if (!app.credential[0]) {
+            set_error("Pair the reader first.", 0);
+            return 0;
+        }
+        if (!exchange_token())
+            return 0;
+    }
+
     fetch_descriptor();
-    return check_session();
+    if (check_session())
+        return 1;
+
+    /* The saved access token was rejected. Try the pairing token once. */
+    if (app.credential[0]) {
+        copy_text(app.message, sizeof(app.message),
+                  "Saved token rejected. Trying the pairing token...");
+        if (exchange_token()) {
+            fetch_descriptor();
+            if (check_session())
+                return 1;
+        }
+    }
+    set_error("The saved token is no longer valid. Pair the reader again.", 0);
+    return 0;
 }
 
 /* ------------------------------------------------------------------ */
@@ -956,7 +980,7 @@ static void load_icon(void)
             fclose(f);
         }
     }
-    icon = LoadPNGStretch(path, 72, 72, 1, 1);
+    icon = LoadPNGStretch(path, 84, 84, 1, 1);
 }
 
 static void draw_all(void)
@@ -964,15 +988,9 @@ static void draw_all(void)
     int w = ScreenWidth();
     ClearScreen();
 
-    /* Header */
-    int title_x = 30;
-    if (icon) {
-        DrawBitmap(30, 20, icon);
-        title_x = 118;
-    }
-    SetFont(font_title, BLACK);
-    DrawTextRect(title_x, 40, w - title_x - 30, 54, "T3 Code", ALIGN_LEFT | VALIGN_TOP);
-    DrawLine(30, 112, w - 30, 112, BLACK);
+    /* Header: the icon alone. */
+    if (icon)
+        DrawBitmap(30, 14, icon);
 
     /* Big status */
     SetFont(font_status, BLACK);
@@ -1156,6 +1174,17 @@ static int main_handler(int type, int par1, int par2)
 
     case EVT_SHOW:
         redraw();
+        if (!boot_checked) {
+            boot_checked = 1;
+            if (app.base[0] && app.token[0]) {
+                copy_text(app.message, sizeof(app.message),
+                          "Checking the saved server token...");
+                redraw();
+                connect_now();
+                config_save();
+                redraw();
+            }
+        }
         return 1;
 
     case EVT_POINTERUP:
