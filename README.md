@@ -15,6 +15,8 @@ When the reader is connected, the main screen shows the thread list:
 - Settled threads appear as compact rows with Un-Settle.
 - Page Down and Page Up scroll the list; a swipe also scrolls.
 - Tap a section header to collapse or expand it. The chevron shows the state.
+  The scroll position stays when a section opens or closes.
+- Cards, badges and the search field have rounded corners.
 
 The icons are embedded in the binary as black PNGs rendered from Lucide
 (`icons/`). The SVG source and the PNG are both kept.

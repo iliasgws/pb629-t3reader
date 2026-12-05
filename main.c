@@ -1349,11 +1349,23 @@ static int draw_section(const char *title, int count, int y, int open)
     return y + 54;
 }
 
+static void draw_round_rect(int x, int y, int w, int h, int r)
+{
+    DrawLine(x + r, y, x + w - r, y, BLACK);
+    DrawLine(x + r, y + h, x + w - r, y + h, BLACK);
+    DrawLine(x, y + r, x, y + h - r, BLACK);
+    DrawLine(x + w, y + r, x + w, y + h - r, BLACK);
+    DrawCircleQuarter(x + r, y + r, r, ROUND_TOP_LEFT, 1, BLACK, WHITE);
+    DrawCircleQuarter(x + w - r, y + r, r, ROUND_TOP_RIGHT, 1, BLACK, WHITE);
+    DrawCircleQuarter(x + r, y + h - r, r, ROUND_BOTTOM_LEFT, 1, BLACK, WHITE);
+    DrawCircleQuarter(x + w - r, y + h - r, r, ROUND_BOTTOM_RIGHT, 1, BLACK, WHITE);
+}
+
 static void draw_card(int index, int y)
 {
     thread_row *r = &threads[index];
-    DrawRect(24, y, 710, 150, BLACK);
-    DrawRect(44, y + 20, 46, 46, BLACK);
+    draw_round_rect(24, y, 710, 150, 12);
+    draw_round_rect(44, y + 20, 46, 46, 8);
     char ini[8];
     initials(r->project, ini, sizeof(ini));
     SetFont(font_body, BLACK);
@@ -1369,18 +1381,18 @@ static void draw_card(int index, int y)
     DrawTextRect(44, y + 78, 650, 32, fit, ALIGN_LEFT | VALIGN_TOP);
     draw_icon(IC_MONITOR, 44, y + 118, 22);
     SetFont(font_small, DGRAY);
-    DrawTextRect(74, y + 114, 220, 28, r->machine, ALIGN_LEFT | VALIGN_TOP);
-    draw_icon(IC_ALARM, 470, y + 116, 22);
-    DrawTextRect(500, y + 114, 80, 28, "Snooze", ALIGN_LEFT | VALIGN_TOP);
-    draw_icon(IC_CHECK, 600, y + 116, 22);
-    DrawTextRect(630, y + 114, 80, 28, "Settle", ALIGN_LEFT | VALIGN_TOP);
+    DrawTextRect(74, y + 118, 220, 22, r->machine, ALIGN_LEFT | VALIGN_MIDDLE);
+    draw_icon(IC_ALARM, 470, y + 118, 22);
+    DrawTextRect(500, y + 118, 80, 22, "Snooze", ALIGN_LEFT | VALIGN_MIDDLE);
+    draw_icon(IC_CHECK, 600, y + 118, 22);
+    DrawTextRect(630, y + 118, 80, 22, "Settle", ALIGN_LEFT | VALIGN_MIDDLE);
 }
 
 static void draw_compact(int index, int y, int undo)
 {
     thread_row *r = &threads[index];
-    DrawRect(24, y, 710, 50, BLACK);
-    DrawRect(40, y + 7, 36, 36, BLACK);
+    draw_round_rect(24, y, 710, 50, 10);
+    draw_round_rect(40, y + 7, 36, 36, 7);
     char ini[8];
     initials(r->project, ini, sizeof(ini));
     SetFont(font_small, BLACK);
@@ -1406,7 +1418,7 @@ static void draw_topbar(void)
     FillArea(0, 0, w, 96, WHITE);
     if (icon)
         StretchBitmap(24, 18, 56, 56, icon, 0);
-    DrawRect(100, 26, 360, 50, BLACK);
+    draw_round_rect(100, 26, 360, 50, 10);
     draw_icon(IC_SEARCH, 112, 38, 26);
     SetFont(font_body, DGRAY);
     DrawTextRect(148, 35, 300, 32, "Search for threads", ALIGN_LEFT | VALIGN_TOP);
@@ -1414,6 +1426,36 @@ static void draw_topbar(void)
     draw_icon(IC_PEN, 568, 32, 36);
     draw_icon(IC_FUNNEL, 624, 32, 36);
     draw_icon(IC_SETTINGS, 680, 32, 36);
+}
+
+static int measure_content(void)
+{
+    int y = 0;
+    y += 54;
+    if (sec_open[0]) {
+        int n = 0;
+        for (int i = 0; i < thread_count && n < 3; i++)
+            if (!threads[i].settled && !threads[i].snoozed)
+                n++;
+        y += n * 164;
+    }
+    y += 54;
+    if (sec_open[1]) {
+        int n = 0;
+        for (int i = 0; i < thread_count && n < 3; i++)
+            if (!threads[i].settled && threads[i].snoozed)
+                n++;
+        y += n * 60;
+    }
+    y += 54;
+    if (sec_open[2]) {
+        int n = 0;
+        for (int i = 0; i < thread_count && n < 12; i++)
+            if (threads[i].settled)
+                n++;
+        y += n * 60;
+    }
+    return 104 + y;
 }
 
 static void draw_threads(void)
@@ -1466,7 +1508,7 @@ static void draw_threads(void)
             }
         }
     }
-    content_height = y + scroll_y;
+    content_height = measure_content();
     int max_scroll = content_height - 900;
     if (max_scroll < 0)
         max_scroll = 0;
@@ -1477,6 +1519,9 @@ static void draw_threads(void)
 
     draw_topbar();
 
+    /* Dotted scrollbar track, with a solid thumb when the list scrolls. */
+    for (int dot = 110; dot < 960; dot += 10)
+        FillArea(746, dot, 3, 4, BLACK);
     if (content_height > 900) {
         int track = 860, top = 110;
         int thumb = track * 900 / content_height;
@@ -1486,7 +1531,7 @@ static void draw_threads(void)
         if (max_scroll < 1)
             max_scroll = 1;
         int pos = top + scroll_y * (track - thumb) / max_scroll;
-        FillArea(744, pos, 5, thumb, BLACK);
+        FillArea(744, pos, 6, thumb, BLACK);
     }
     FullUpdate();
 }
@@ -1771,7 +1816,13 @@ static void handle_touch(int x, int y)
         for (int i = 0; i < 3; i++) {
             if (inside(x, y, 24, sec_y[i], 710, 54)) {
                 sec_open[i] = !sec_open[i];
-                scroll_y = 0;
+                int max_scroll = measure_content() - 900;
+                if (max_scroll < 0)
+                    max_scroll = 0;
+                if (scroll_y > max_scroll)
+                    scroll_y = max_scroll;
+                if (scroll_y < 0)
+                    scroll_y = 0;
                 redraw();
                 return;
             }
