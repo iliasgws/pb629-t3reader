@@ -13,7 +13,8 @@ When the reader is connected, the main screen shows the thread list:
 - Thread cards with the project badge, project name, time, title, machine name,
   and Snooze and Settle actions.
 - Settled threads appear as compact rows with Un-Settle.
-- Page Down and Page Up scroll the list.
+- Page Down and Page Up scroll the list; a swipe also scrolls.
+- Tap a section header to collapse or expand it. The chevron shows the state.
 
 The icons are embedded in the binary as black PNGs rendered from Lucide
 (`icons/`). The SVG source and the PNG are both kept.

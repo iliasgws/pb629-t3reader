@@ -117,6 +117,9 @@ static struct { char id[64]; char title[96]; } projects[MAX_PROJECTS];
 static int project_count;
 static int scroll_y;
 static int content_height;
+static int sec_open[3] = {1, 0, 1};
+static int sec_y[3];
+static int drag_y = -1;
 
 enum {
     IC_SEARCH, IC_FOLDER, IC_PEN, IC_FUNNEL, IC_SETTINGS, IC_MONITOR,
@@ -1334,7 +1337,7 @@ static void initials(const char *text, char *out, size_t size)
     }
 }
 
-static int draw_section(const char *title, int count, int y, int chevron)
+static int draw_section(const char *title, int count, int y, int open)
 {
     SetFont(font_status, DGRAY);
     DrawTextRect(24, y, 460, 46, title, ALIGN_LEFT | VALIGN_TOP);
@@ -1342,7 +1345,7 @@ static int draw_section(const char *title, int count, int y, int chevron)
     snprintf(buf, sizeof(buf), "%d", count);
     SetFont(font_body, DGRAY);
     DrawTextRect(620, y + 10, 50, 30, buf, ALIGN_RIGHT | VALIGN_TOP);
-    draw_icon(chevron, 690, y + 8, 28);
+    draw_icon(open ? IC_CHEV_D : IC_CHEV_R, 690, y + 8, 28);
     return y + 54;
 }
 
@@ -1407,10 +1410,10 @@ static void draw_topbar(void)
     draw_icon(IC_SEARCH, 112, 38, 26);
     SetFont(font_body, DGRAY);
     DrawTextRect(148, 35, 300, 32, "Search for threads", ALIGN_LEFT | VALIGN_TOP);
-    draw_icon(IC_FOLDER, 486, 34, 32);
-    draw_icon(IC_PEN, 538, 34, 32);
-    draw_icon(IC_FUNNEL, 590, 34, 32);
-    draw_icon(IC_SETTINGS, 642, 34, 32);
+    draw_icon(IC_FOLDER, 512, 32, 36);
+    draw_icon(IC_PEN, 568, 32, 36);
+    draw_icon(IC_FUNNEL, 624, 32, 36);
+    draw_icon(IC_SETTINGS, 680, 32, 36);
 }
 
 static void draw_threads(void)
@@ -1427,34 +1430,50 @@ static void draw_threads(void)
     }
 
     int y = 104 - scroll_y;
-    y = draw_section("Done", done, y, IC_CHEV_D);
-    int shown = 0;
-    for (int i = 0; i < thread_count && shown < 3; i++) {
-        if (!threads[i].settled && !threads[i].snoozed) {
-            draw_card(i, y);
-            y += 164;
-            shown++;
+    sec_y[0] = y;
+    y = draw_section("Done", done, y, sec_open[0]);
+    if (sec_open[0]) {
+        int shown = 0;
+        for (int i = 0; i < thread_count && shown < 3; i++) {
+            if (!threads[i].settled && !threads[i].snoozed) {
+                draw_card(i, y);
+                y += 164;
+                shown++;
+            }
         }
     }
-    y = draw_section("Snoozed", snoozed, y, IC_CHEV_R);
-    shown = 0;
-    for (int i = 0; i < thread_count && shown < 3; i++) {
-        if (!threads[i].settled && threads[i].snoozed) {
-            draw_compact(i, y, 0);
-            y += 60;
-            shown++;
+    sec_y[1] = y;
+    y = draw_section("Snoozed", snoozed, y, sec_open[1]);
+    if (sec_open[1]) {
+        int shown = 0;
+        for (int i = 0; i < thread_count && shown < 3; i++) {
+            if (!threads[i].settled && threads[i].snoozed) {
+                draw_compact(i, y, 0);
+                y += 60;
+                shown++;
+            }
         }
     }
-    y = draw_section("Settled", settled, y, IC_CHEV_D);
-    shown = 0;
-    for (int i = 0; i < thread_count && shown < 12; i++) {
-        if (threads[i].settled) {
-            draw_compact(i, y, 1);
-            y += 60;
-            shown++;
+    sec_y[2] = y;
+    y = draw_section("Settled", settled, y, sec_open[2]);
+    if (sec_open[2]) {
+        int shown = 0;
+        for (int i = 0; i < thread_count && shown < 12; i++) {
+            if (threads[i].settled) {
+                draw_compact(i, y, 1);
+                y += 60;
+                shown++;
+            }
         }
     }
     content_height = y + scroll_y;
+    int max_scroll = content_height - 900;
+    if (max_scroll < 0)
+        max_scroll = 0;
+    if (scroll_y > max_scroll)
+        scroll_y = max_scroll;
+    if (scroll_y < 0)
+        scroll_y = 0;
 
     draw_topbar();
 
@@ -1748,6 +1767,17 @@ static int inside(int x, int y, int rx, int ry, int rw, int rh)
 static void handle_touch(int x, int y)
 {
     int w = ScreenWidth();
+    if (app.status == ST_CONNECTED && app.threads_loaded) {
+        for (int i = 0; i < 3; i++) {
+            if (inside(x, y, 24, sec_y[i], 710, 54)) {
+                sec_open[i] = !sec_open[i];
+                scroll_y = 0;
+                redraw();
+                return;
+            }
+        }
+        return;
+    }
     if (app.status == ST_RELAY) {
         if (inside(x, y, 30, 776, w - 60, 64)) {
             fetch_relay_envs();
@@ -1826,7 +1856,28 @@ static int main_handler(int type, int par1, int par2)
         }
         return 1;
 
+    case EVT_POINTERDOWN:
+        if (app.status == ST_CONNECTED && app.threads_loaded)
+            drag_y = par2;
+        return 1;
+
     case EVT_POINTERUP:
+        if (app.status == ST_CONNECTED && app.threads_loaded && drag_y >= 0) {
+            int dy = drag_y - par2;
+            drag_y = -1;
+            if (dy > 24 || dy < -24) {
+                int max_scroll = content_height - 900;
+                if (max_scroll < 0)
+                    max_scroll = 0;
+                scroll_y += dy;
+                if (scroll_y > max_scroll)
+                    scroll_y = max_scroll;
+                if (scroll_y < 0)
+                    scroll_y = 0;
+                redraw();
+                return 1;
+            }
+        }
         handle_touch(par1, par2);
         return 1;
 
