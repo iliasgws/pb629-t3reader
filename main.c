@@ -37,6 +37,7 @@
 
 #include "inkview.h"
 #include "jsmn.h"
+#include "icon_png.h"
 
 #define APP_NAME "t3reader"
 #define APP_DIR "/mnt/ext1/applications/" APP_NAME
@@ -86,6 +87,7 @@ static ifont *font_title;
 static ifont *font_body;
 static ifont *font_small;
 static ifont *font_status;
+static ibitmap *icon;
 
 /* The setup page runs on a background thread and hands one link to the UI. */
 static volatile int g_link_ready;
@@ -934,16 +936,42 @@ static void draw_button(int x, int y, int w, int h, const char *label)
     DrawTextRect(x, y, w, h, label, ALIGN_CENTER | VALIGN_MIDDLE);
 }
 
+/* Keep the icon beside the config, so one installed folder has everything. */
+static void load_icon(void)
+{
+    char path[160];
+    snprintf(path, sizeof(path), "%s/icon.png", APP_DIR);
+    int need = 1;
+    FILE *f = fopen(path, "rb");
+    if (f) {
+        fseek(f, 0, SEEK_END);
+        long n = ftell(f);
+        fclose(f);
+        need = n != (long)icon_png_len;
+    }
+    if (need) {
+        f = fopen(path, "wb");
+        if (f) {
+            fwrite(icon_png, 1, icon_png_len, f);
+            fclose(f);
+        }
+    }
+    icon = LoadPNGStretch(path, 72, 72, 1, 1);
+}
+
 static void draw_all(void)
 {
     int w = ScreenWidth();
     ClearScreen();
 
     /* Header */
+    int title_x = 30;
+    if (icon) {
+        DrawBitmap(30, 20, icon);
+        title_x = 118;
+    }
     SetFont(font_title, BLACK);
-    DrawTextRect(30, 24, w - 60, 54, "T3 Code", ALIGN_LEFT | VALIGN_TOP);
-    SetFont(font_small, DGRAY);
-    DrawTextRect(30, 76, w - 60, 26, "PocketBook Verse client", ALIGN_LEFT | VALIGN_TOP);
+    DrawTextRect(title_x, 40, w - title_x - 30, 54, "T3 Code", ALIGN_LEFT | VALIGN_TOP);
     DrawLine(30, 112, w - 30, 112, BLACK);
 
     /* Big status */
@@ -1118,6 +1146,7 @@ static int main_handler(int type, int par1, int par2)
         font_status = OpenFont(DEFAULTFONTB, 32, 1);
         font_body = OpenFont(DEFAULTFONT, 22, 1);
         font_small = OpenFont(DEFAULTFONT, 17, 1);
+        load_icon();
         config_load();
         pthread_t th;
         if (pthread_create(&th, NULL, setup_server, NULL) == 0)
