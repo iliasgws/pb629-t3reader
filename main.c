@@ -174,7 +174,7 @@ static int ui_dark;
 #define CHAT_VIEW_TOP 104
 #define CHAT_VIEW_BOTTOM 872
 #define CHAT_VIEW_H (CHAT_VIEW_BOTTOM - CHAT_VIEW_TOP)
-#define COMPOSER_Y 904
+#define COMPOSER_Y 910
 #define COMPOSER_H 56
 #define CHAT_MAX_BODY (16 * 1024 * 1024)
 
@@ -1690,6 +1690,27 @@ static void clean_markdown(char *s)
     *w = 0;
 }
 
+/* Attachment images already show in the attachment line. */
+static void strip_image_markdown(char *s)
+{
+    char *r = s;
+    char *w = s;
+    while (*r) {
+        if (r[0] == '!' && r[1] == '[') {
+            char *close = strchr(r + 2, ']');
+            if (close && close[1] == '(') {
+                char *end = strchr(close + 2, ')');
+                if (end) {
+                    r = end + 1;
+                    continue;
+                }
+            }
+        }
+        *w++ = *r++;
+    }
+    *w = 0;
+}
+
 static void chat_clear(void)
 {
     for (int i = 0; i < chat_count; i++) {
@@ -1884,9 +1905,12 @@ static char *attachment_summary(const char *js, jsmntok_t *t, int n, int obj)
         else if (size >= 1024)
             o += snprintf(buf + o, sizeof(buf) - (size_t)o, "%s (%s, %d KB)", name,
                           mime[0] ? mime : "file", size / 1024);
-        else
+        else if (size > 0)
             o += snprintf(buf + o, sizeof(buf) - (size_t)o, "%s (%s, %d B)", name,
                           mime[0] ? mime : "file", size);
+        else
+            o += snprintf(buf + o, sizeof(buf) - (size_t)o, "%s (%s)", name,
+                          mime[0] ? mime : "file");
         count++;
         if (count == 3) {
             snprintf(buf + o, sizeof(buf) - (size_t)o, ", ...");
@@ -1914,6 +1938,7 @@ static void parse_chat_item(const char *js, jsmntok_t *t, int n, int obj)
         if (!text)
             return;
         chat_kind kind = type[0] == 'u' ? CK_USER : CK_ASSISTANT;
+        strip_image_markdown(text);
         if (kind == CK_ASSISTANT)
             clean_markdown(text);
         char *attachments = attachment_summary(js, t, n, obj);
@@ -4021,16 +4046,17 @@ static void draw_thread(void)
     }
 
     int show_stop = cur_valid && cur_thread.working && active_run_id[0];
+    DrawLine(24, CHAT_VIEW_BOTTOM, 734, CHAT_VIEW_BOTTOM, COL_LINE);
     if (chat_status[0]) {
         SetFont(font_small, COL_2);
         char fit[300];
         fit_text(chat_status, 710, fit, sizeof(fit));
-        DrawTextRect(24, 876, 710, 22, fit, ALIGN_LEFT | VALIGN_TOP);
+        DrawTextRect(24, 880, 710, 22, fit, ALIGN_LEFT | VALIGN_TOP);
     } else if (show_stop) {
         char elapsed[40];
         elapsed_text(cur_thread.started, elapsed, sizeof(elapsed));
         SetFont(font_small, COL_2);
-        DrawTextRect(24, 876, 500, 22, elapsed, ALIGN_LEFT | VALIGN_TOP);
+        DrawTextRect(24, 880, 500, 22, elapsed, ALIGN_LEFT | VALIGN_TOP);
     }
 
     int composer_w = show_stop ? 570 : 710;
