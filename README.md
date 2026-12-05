@@ -24,6 +24,14 @@ change recipes, invariants and the validation loop. The documentation index is
 | ![Dark home](docs/screenshots/home-dark.png) | ![Dark chat](docs/screenshots/chat-dark.png) |
 | **Expanded reasoning** | **Empty thread** |
 | ![Reasoning](docs/screenshots/chat-reasoning.png) | ![Empty](docs/screenshots/chat-empty.png) |
+| **Thread actions** | **Hold progress** |
+| ![Actions](docs/screenshots/actions.png) | ![Hold](docs/screenshots/hold.png) |
+| **Snooze choices** | **Dark actions** |
+| ![Snooze](docs/screenshots/snooze-menu.png) | ![Dark actions](docs/screenshots/actions-dark.png) |
+| **Plan** | **Question** |
+| ![Plan](docs/screenshots/plan.png) | ![Question](docs/screenshots/question.png) |
+| **Attachments** | **Error and retry** |
+| ![Attachments](docs/screenshots/attachments.png) | ![Error](docs/screenshots/error.png) |
 
 | Working section | Project picker |
 |---|---|
@@ -41,8 +49,8 @@ The app also has its own icon in the reader's app library:
 - Pair through a public HTTPS address with a secret gate header.
 - Save the server, the access token and the gate secret on the reader.
 - Reconnect by itself after a restart.
-- Show real threads from the server, grouped as Working, Done, Snoozed and
-  Settled.
+- Show real threads from the server, grouped as Working, Done, Snoozed,
+  Settled and Archived.
 - Show a running thread with a dashed circle and the elapsed time. The time
   updates every minute.
 - Collapse and expand each section. The scroll position stays.
@@ -58,6 +66,16 @@ The app also has its own icon in the reader's app library:
   the socket, and sends `message.dispatch`.
 - Show a reply that the server queues behind the current run as **Queued**.
   When the transcript catches up, the real message replaces it.
+- Long-press a thread to open the action sheet. Hold the ring for 1.5 seconds
+  to run an action.
+- Pin and unpin, settle and un-settle, snooze (1 hour, tonight, tomorrow, next
+  week) and wake, rename, mark unread, archive and unarchive, and delete with
+  confirmation. Every action sends a real server command and refreshes the
+  list.
+- The Snooze and Settle buttons on a card use the same hold.
+- Show plans (including todo lists), questions and answers, attachment names
+  and sizes, errors with Retry, and queued messages.
+- Show the run status and a Stop button near the composer.
 - Follow the reader's dark mode. One palette covers the whole app.
 - Show connection and machine details in Settings.
 - Refresh the thread list.
@@ -65,14 +83,18 @@ The app also has its own icon in the reader's app library:
 
 ## What does not work yet
 
-- Snooze, Settle and Un-Settle are drawn but not sent to the server. The
-  commands also need the WebSocket RPC.
 - The composer sends text only. It does not send files or pictures.
-- Attachments, plans, approvals and questions from the agent are not shown.
+- This account had no pending approval or proposed plan during the test. The
+  renderers and commands exist, but they were not exercised with real data.
+- Approve and Deny buttons are built from the server's approval options. No
+  live approval was available to press.
+- Mark unread needs a completed run. The server refuses it for an empty thread.
+- Unarchive works for threads archived during the same app session. The
+  archived-thread RPC did not answer for this paired token.
+- Stop was not pressed during the test because it would stop the test run.
 - The T3 Connect relay can list machines but cannot open them. See
   [T3 Connect](#t3-connect).
-- Touch swipe scrolling is implemented but not yet checked on a physical
-  device.
+- Touch swipe scrolling is checked on the emulator, not on a physical device.
 
 ## How it connects
 
@@ -153,6 +175,22 @@ GET /ws?orchestrationProtocol=2&wsTicket=<ticket>
 
 The command is `orchestration.dispatchCommand` with a `message.dispatch`
 payload. The server answers `Success` with a sequence number.
+
+### Thread actions
+
+The action sheet uses the same RPC. It sends real commands for pin, settle,
+snooze, rename, mark unread, archive and delete. The pause before an action is
+1.5 seconds. The ring shows the time and cancels when the finger moves.
+
+```text
+thread.pin / thread.unpin
+thread.settle / thread.unsettle
+thread.snooze (snoozedUntil) / thread.unsnooze
+thread.metadata.update (title)
+thread.mark-unread
+thread.archive / thread.unarchive
+thread.delete
+```
 
 ## Build
 

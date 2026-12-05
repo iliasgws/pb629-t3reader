@@ -23,6 +23,8 @@ does not run an agent.
 10. Split the app into this repository.
 11. Added the thread screen, real transcript, reasoning blocks and composer.
 12. Added the WebSocket send path and app-wide dark mode.
+13. Added the action sheet, press-and-hold, thread commands and swipe fix.
+14. Added plans, questions, attachments, retry, run status and Stop.
 
 ## Decisions
 
@@ -97,6 +99,30 @@ The reply is one JSON frame:
 ```json
 {"_tag":"Exit","requestId":"1","exit":{"_tag":"Success","value":{"sequence":1}}}
 ```
+
+### Thread commands and hold
+
+Every action is a real `orchestration.dispatchCommand` call:
+`thread.pin`, `thread.unpin`, `thread.settle`, `thread.unsettle`,
+`thread.snooze`, `thread.unsnooze`, `thread.metadata.update`,
+`thread.mark-unread`, `thread.archive`, `thread.unarchive` and `thread.delete`.
+
+The action sheet keeps the thread id, not the list index. The list can reorder
+after a command, so a saved index would point at another thread.
+
+A hold starts on pointer down and fills a ring for 1.5 seconds. A move over 20
+pixels cancels. The ring uses a partial update, so the e-ink does not flash. A
+release after the action does not also count as a tap.
+
+### Chat item actions
+
+The drawing pass records button rectangles in `chat_zones`. A touch sends the
+real command:
+
+- approval: `runtime-request.respond` with `decision`
+- question: `runtime-request.respond` with `answers`
+- retry: `prepared-run.retry`
+- stop: `run.interrupt` with `holdQueue: true`
 
 ### One palette for dark mode
 
@@ -180,6 +206,42 @@ The firmware restores `global.cfg` from `global.cfg.back` at boot. Set
 own screens. The app must invert its own palette to match. Without the reboot,
 the InkView in-memory config stays at the old value.
 
+### A stale list index can target the wrong thread
+
+After a command the list refreshes and can reorder. The action sheet originally
+kept an index, so a later delete confirmation showed the wrong thread. It now
+keeps `sheet_id` and resolves it again on every draw and action.
+
+### The keyboard buffer can be the callback argument
+
+`OpenKeyboard` passes its own buffer to the callback. A rename callback copied
+that buffer onto itself. `snprintf` with overlapping source and destination
+produced an empty title, and the server refused the command. Copy through a
+temporary buffer first.
+
+### A long thread can exceed the first limits
+
+The first transcript buffer was 8 MB and 400,000 JSON tokens. The live test
+thread outgrew it. The limits are now 16 MB, 800,000 tokens and 2,500 chat
+rows. Keep the most recent rows and scroll to the bottom.
+
+### Mark unread needs a completed run
+
+The server refuses `thread.mark-unread` for a thread with no completed run. The
+action only appears when `latestRunCompletedAt` is set.
+
+### The archived-thread RPC did not answer
+
+`orchestration.getArchivedShellSnapshot` returned no frame for the paired
+token. The app remembers the threads it archives in `local_archived[]` so
+Unarchive still works in that session. Do not treat the RPC as required.
+
+### Swipe needs the last move position
+
+`EVT_POINTERUP` can report the start position. The app records
+`EVT_POINTERMOVE` and `EVT_POINTERDRAG` and uses the last position at release.
+Without this, a swipe did nothing on the emulator.
+
 ### A reboot can show a PIN lock
 
 The emulator can ask for a four-digit PIN after a reboot. Its state is in
@@ -253,10 +315,10 @@ with the project title `No project` is a no-project thread.
 
 ## Next steps
 
-1. Use the same WebSocket path for Settle, Un-Settle and Snooze.
-2. Show attachments, plans, approvals and agent questions in the transcript.
-3. Add snooze choices: one hour, tonight, tomorrow, next week.
-4. Check swipe scrolling and the scrollbar click on a physical device.
+1. Test a live approval and a pending question.
+2. Make the archived-thread RPC work, or persist the local archive list.
+3. Add a Stop confirmation for a run that the user did not start.
+4. Check swipe, hold and the scrollbar on a physical device.
 5. Check the manual WebSocket upgrade on a LAN address without TLS.
 
 ## Limits of the emulator

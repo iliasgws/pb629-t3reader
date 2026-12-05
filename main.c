@@ -73,6 +73,7 @@ typedef enum {
     ST_SETTINGS,
     ST_PROJECTS,
     ST_THREAD,
+    ST_ACTIONS,
     ST_ERROR
 } status_t;
 
@@ -115,6 +116,9 @@ typedef struct {
     char machine[48];
     int settled;
     int snoozed;
+    int pinned;
+    int archived;
+    int completed_run;
     int working;
 } thread_row;
 
@@ -124,9 +128,11 @@ static struct { char id[64]; char title[96]; } projects[MAX_PROJECTS];
 static int project_count;
 static int scroll_y;
 static int content_height;
-static int sec_open[4] = {1, 1, 0, 1};
-static int sec_y[4];
+static int sec_open[5] = {1, 1, 0, 1, 0};
+static int sec_y[5];
 static int drag_y = -1;
+static int touch_last_y;
+static int touch_moved;
 static char filter_project[64];
 static char filter_label[96];
 static char search_query[96];
@@ -145,7 +151,8 @@ enum {
     IC_SEARCH, IC_FOLDER, IC_PEN, IC_FUNNEL, IC_SETTINGS, IC_MONITOR,
     IC_ALARM, IC_CHECK, IC_CHEV_D, IC_CHEV_R, IC_UNDO, IC_ARROW_LEFT,
     IC_REFRESH, IC_CIRCLE_DASHED, IC_FOLDER_OPEN, IC_TERMINAL,
-    IC_ALERT, IC_SEND, IC_BRAIN, IC_COUNT
+    IC_ALERT, IC_SEND, IC_BRAIN, IC_PIN, IC_ARCHIVE, IC_MAIL, IC_TRASH,
+    IC_CLOCK, IC_SHIELD, IC_HELP, IC_PAPERCLIP, IC_LIST, IC_STOP, IC_COUNT
 };
 static ibitmap *icon_bmps[IC_COUNT];
 static ibitmap *icon_bmps_w[IC_COUNT];
@@ -163,13 +170,13 @@ static int ui_dark;
 #define COL_LINE (ui_dark ? DGRAY : LGRAY)
 
 /* Thread screen. */
-#define MAX_CHAT_ITEMS 900
+#define MAX_CHAT_ITEMS 2500
 #define CHAT_VIEW_TOP 104
 #define CHAT_VIEW_BOTTOM 872
 #define CHAT_VIEW_H (CHAT_VIEW_BOTTOM - CHAT_VIEW_TOP)
 #define COMPOSER_Y 904
 #define COMPOSER_H 56
-#define CHAT_MAX_BODY (8 * 1024 * 1024)
+#define CHAT_MAX_BODY (16 * 1024 * 1024)
 
 typedef enum {
     CK_USER,
@@ -178,7 +185,10 @@ typedef enum {
     CK_FILE,
     CK_ERROR,
     CK_NOTICE,
-    CK_REASONING
+    CK_REASONING,
+    CK_PLAN,
+    CK_APPROVAL,
+    CK_QUESTION
 } chat_kind;
 
 typedef struct {
@@ -187,6 +197,16 @@ typedef struct {
     char *detail;
     char time[24];
     char message_id[40];
+    char request_id[80];
+    char question_id[80];
+    char question[240];
+    char options[4][80];
+    char option_ids[4][40];
+    int option_count;
+    int multi_select;
+    int allow_custom;
+    char run_id[160];
+    int can_retry;
     int failed;
     int expanded;
     int queued;
@@ -201,13 +221,69 @@ static int reason_y[MAX_CHAT_ITEMS];
 static int reason_h[MAX_CHAT_ITEMS];
 static int reason_idx[MAX_CHAT_ITEMS];
 static int reason_count;
+
+typedef enum {
+    CZ_APPROVAL,
+    CZ_QUESTION_OPTION,
+    CZ_QUESTION_CUSTOM,
+    CZ_RETRY,
+    CZ_STOP
+} chat_zone_kind;
+
+typedef struct {
+    int x, y, w, h;
+    chat_zone_kind kind;
+    char request_id[80];
+    char value[128];
+    char question_id[80];
+    char run_id[160];
+} chat_zone;
+
+static chat_zone chat_zones[48];
+static int chat_zone_count;
 static int chat_state; /* 0 loading, 1 ready, 2 error, 3 empty */
 static char chat_error[240];
 static char chat_status[240];
+static char active_run_id[200];
+static char pending_question_id[80];
+static char pending_request_id[80];
 static int chat_sending;
 static int list_scroll_saved;
 static thread_row cur_thread;
 static int cur_valid;
+
+#define MAX_LOCAL_ARCHIVED 16
+static thread_row local_archived[MAX_LOCAL_ARCHIVED];
+static int local_archived_count;
+
+/* Thread action sheet. */
+enum {
+    ACT_PIN, ACT_UNPIN, ACT_SETTLE, ACT_UNSETTLE, ACT_SNOOZE_MENU, ACT_UNSNOOZE,
+    ACT_RENAME, ACT_MARK_UNREAD, ACT_ARCHIVE, ACT_UNARCHIVE, ACT_DELETE_MENU,
+    ACT_DELETE_CONFIRM, ACT_SNOOZE_1H, ACT_SNOOZE_TONIGHT, ACT_SNOOZE_TOMORROW,
+    ACT_SNOOZE_WEEK, ACT_SNOOZE_BACK, ACT_CANCEL, ACT_SHEET
+};
+static int sheet_thread = -1;
+static char sheet_id[80];
+static int sheet_page; /* 0 main, 1 snooze, 2 delete */
+static char sheet_error[240];
+static char sheet_rename[200];
+static int sheet_row_action[16];
+static int sheet_row_y[16];
+static int sheet_row_h[16];
+static int sheet_row_hold[16];
+static int sheet_row_count;
+static char list_toast[240];
+static int list_toast_error;
+
+/* Press and hold. */
+static int hold_active;
+static long hold_start_ms;
+static int hold_action;
+static int hold_thread;
+static int hold_cx, hold_cy, hold_r;
+static int hold_origin_x, hold_origin_y;
+static int hold_fired;
 
 /* The setup page runs on a background thread and hands one link to the UI. */
 static volatile int g_link_ready;
@@ -232,6 +308,9 @@ static void redraw(void);
 static void config_save(void);
 static void set_error(const char *text, int code);
 static void draw_button(int x, int y, int w, int h, const char *label);
+static void fetch_archived(void);
+static int inside(int x, int y, int rx, int ry, int rw, int rh);
+static void toast_tick(void);
 
 /* ------------------------------------------------------------------ */
 /* Small helpers                                                      */
@@ -1357,6 +1436,9 @@ static void fetch_threads(void)
             jsmntok_t *upd = obj_get(body, t, n, i, "updatedAt");
             jsmntok_t *set = obj_get(body, t, n, i, "settledAt");
             jsmntok_t *sno = obj_get(body, t, n, i, "snoozedUntil");
+            jsmntok_t *pin = obj_get(body, t, n, i, "pinnedAt");
+            jsmntok_t *arc = obj_get(body, t, n, i, "archivedAt");
+            jsmntok_t *done_run = obj_get(body, t, n, i, "latestRunCompletedAt");
             jsmntok_t *status = obj_get(body, t, n, i, "status");
             jsmntok_t *arun = obj_get(body, t, n, i, "activityRunStatus");
             jsmntok_t *start = obj_get(body, t, n, i, "activityRunStartedAt");
@@ -1368,6 +1450,9 @@ static void fetch_threads(void)
             tok_str(body, upd, r->updated, sizeof(r->updated));
             r->settled = set && set->type == JSMN_STRING;
             r->snoozed = sno && sno->type == JSMN_STRING;
+            r->pinned = pin && pin->type == JSMN_STRING;
+            r->archived = arc && arc->type == JSMN_STRING;
+            r->completed_run = done_run && done_run->type == JSMN_STRING;
             char st[32] = "", ar[32] = "";
             tok_str(body, status, st, sizeof(st));
             tok_str(body, arun, ar, sizeof(ar));
@@ -1382,6 +1467,7 @@ static void fetch_threads(void)
     app.threads_loaded = 1;
     free(t);
     free(body);
+    fetch_archived();
 }
 
 /* ------------------------------------------------------------------ */
@@ -1633,19 +1719,30 @@ static void chat_scroll_by(int dy)
 
 static void chat_measure_item(chat_item *item)
 {
+    int extra = item->detail && item->detail[0] ? 28 : 0;
     if (item->kind == CK_USER) {
         int h = text_height(item->text, font_body, 566, 30);
-        item->height = 10 + 22 + 4 + h + 12;
+        item->height = 10 + 22 + 4 + h + extra + 12;
     } else if (item->kind == CK_ASSISTANT) {
         int h = text_height(item->text, font_body, 660, 30);
-        item->height = 24 + h + 8;
+        item->height = 24 + h + extra + 8;
+    } else if (item->kind == CK_PLAN) {
+        int h = text_height(item->text, font_body, 650, 30);
+        item->height = 34 + h + 10;
+    } else if (item->kind == CK_APPROVAL) {
+        int h = text_height(item->text, font_small, 640, 26);
+        int rows = (item->option_count + 1) / 2;
+        item->height = 34 + h + rows * 48 + 16;
+    } else if (item->kind == CK_QUESTION) {
+        int h = text_height(item->text, font_small, 650, 26);
+        item->height = 34 + h + item->option_count * 46 + 50 + 16;
     } else if (item->kind == CK_TOOL) {
         item->height = item->failed ? 54 : 34;
     } else if (item->kind == CK_FILE) {
         item->height = 34;
     } else if (item->kind == CK_ERROR) {
         int h = text_height(item->text, font_body, 620, 28);
-        item->height = 12 + 26 + h + 12;
+        item->height = 12 + 26 + h + (item->can_retry ? 48 : 0) + 12;
     } else if (item->kind == CK_REASONING) {
         if (!item->expanded) {
             item->height = 34;
@@ -1754,6 +1851,51 @@ static void item_time_text(const char *js, jsmntok_t *t, int n, int obj, char *o
         rel_time(iso, out, size);
 }
 
+static char *attachment_summary(const char *js, jsmntok_t *t, int n, int obj)
+{
+    jsmntok_t *arr = obj_get(js, t, n, obj, "attachments");
+    if (!arr || arr->type != JSMN_ARRAY)
+        return NULL;
+    int ai = (int)(arr - t);
+    char buf[500];
+    int o = 0, count = 0;
+    for (int i = ai + 1; i < n && t[i].start < arr->end; i++) {
+        if (t[i].parent != ai || t[i].type != JSMN_OBJECT)
+            continue;
+        char name[120] = "", mime[60] = "";
+        tok_str(js, obj_get(js, t, n, i, "name"), name, sizeof(name));
+        tok_str(js, obj_get(js, t, n, i, "mimeType"), mime, sizeof(mime));
+        int size = 0;
+        jsmntok_t *sz = obj_get(js, t, n, i, "sizeBytes");
+        if (sz && sz->type == JSMN_PRIMITIVE) {
+            char nb[24];
+            tok_str(js, sz, nb, sizeof(nb));
+            size = atoi(nb);
+        }
+        if (!name[0])
+            continue;
+        if (count == 0)
+            o += snprintf(buf + o, sizeof(buf) - (size_t)o, "Attachments: ");
+        else if (o < (int)sizeof(buf) - 4)
+            o += snprintf(buf + o, sizeof(buf) - (size_t)o, ", ");
+        if (size >= 1024 * 1024)
+            o += snprintf(buf + o, sizeof(buf) - (size_t)o, "%s (%s, %d MB)", name,
+                          mime[0] ? mime : "file", size / (1024 * 1024));
+        else if (size >= 1024)
+            o += snprintf(buf + o, sizeof(buf) - (size_t)o, "%s (%s, %d KB)", name,
+                          mime[0] ? mime : "file", size / 1024);
+        else
+            o += snprintf(buf + o, sizeof(buf) - (size_t)o, "%s (%s, %d B)", name,
+                          mime[0] ? mime : "file", size);
+        count++;
+        if (count == 3) {
+            snprintf(buf + o, sizeof(buf) - (size_t)o, ", ...");
+            break;
+        }
+    }
+    return count ? strdup(buf) : NULL;
+}
+
 static void parse_chat_item(const char *js, jsmntok_t *t, int n, int obj)
 {
     jsmntok_t *ty = obj_get(js, t, n, obj, "type");
@@ -1763,6 +1905,9 @@ static void parse_chat_item(const char *js, jsmntok_t *t, int n, int obj)
 
     char time[24];
     item_time_text(js, t, n, obj, time, sizeof(time));
+    jsmntok_t *run = obj_get(js, t, n, obj, "runId");
+    if (run && run->type == JSMN_STRING)
+        tok_str(js, run, active_run_id, sizeof(active_run_id));
 
     if (strcmp(type, "user_message") == 0 || strcmp(type, "assistant_message") == 0) {
         char *text = tok_unescape(js, obj_get(js, t, n, obj, "text"));
@@ -1771,12 +1916,21 @@ static void parse_chat_item(const char *js, jsmntok_t *t, int n, int obj)
         chat_kind kind = type[0] == 'u' ? CK_USER : CK_ASSISTANT;
         if (kind == CK_ASSISTANT)
             clean_markdown(text);
+        char *attachments = attachment_summary(js, t, n, obj);
         int before = chat_count;
-        chat_add(kind, text, NULL, time, 0);
-        if (kind == CK_USER && chat_count > before)
-            tok_str(js, obj_get(js, t, n, obj, "messageId"),
-                    chat_items[before].message_id,
-                    sizeof(chat_items[before].message_id));
+        chat_add(kind, text, attachments, time, 0);
+        if (chat_count > before) {
+            if (kind == CK_USER)
+                tok_str(js, obj_get(js, t, n, obj, "messageId"),
+                        chat_items[before].message_id,
+                        sizeof(chat_items[before].message_id));
+            if (kind == CK_USER) {
+                char intent[40] = "";
+                tok_str(js, obj_get(js, t, n, obj, "inputIntent"), intent, sizeof(intent));
+                if (strcmp(intent, "queued_turn") == 0)
+                    chat_items[before].queued = 1;
+            }
+        }
         return;
     }
 
@@ -1866,7 +2020,14 @@ static void parse_chat_item(const char *js, jsmntok_t *t, int n, int obj)
             free(text);
             text = strdup("The agent reported an error.");
         }
+        int before = chat_count;
         chat_add(CK_ERROR, text, NULL, time, 1);
+        if (chat_count > before) {
+            chat_items[before].can_retry =
+                obj_get(js, t, n, obj, "retry") != NULL && active_run_id[0];
+            copy_text(chat_items[before].run_id, sizeof(chat_items[before].run_id),
+                      active_run_id);
+        }
         return;
     }
 
@@ -1910,11 +2071,174 @@ static void parse_chat_item(const char *js, jsmntok_t *t, int n, int obj)
         return;
     }
 
+    if (strcmp(type, "todo_list") == 0) {
+        jsmntok_t *steps = obj_get(js, t, n, obj, "steps");
+        if (!steps || steps->type != JSMN_ARRAY)
+            return;
+        char buf[3000];
+        int o = 0;
+        int si = (int)(steps - t);
+        for (int i = si + 1; i < n && t[i].start < steps->end; i++) {
+            if (t[i].parent != si || t[i].type != JSMN_OBJECT)
+                continue;
+            char text[240] = "", status[24] = "";
+            tok_str(js, obj_get(js, t, n, i, "text"), text, sizeof(text));
+            tok_str(js, obj_get(js, t, n, i, "status"), status, sizeof(status));
+            if (!text[0])
+                continue;
+            o += snprintf(buf + o, sizeof(buf) - (size_t)o, "%s %s\n",
+                          strcmp(status, "completed") == 0 ? "[x]"
+                          : strcmp(status, "running") == 0 ? "[>]"
+                                                          : "[ ]",
+                          text);
+            if (o >= (int)sizeof(buf) - 300)
+                break;
+        }
+        if (o > 0)
+            chat_add(CK_PLAN, strdup(buf), NULL, time, 0);
+        return;
+    }
+
     if (strcmp(type, "proposed_plan") == 0) {
         char *text = tok_unescape(js, obj_get(js, t, n, obj, "markdown"));
         if (text) {
             clean_markdown(text);
-            chat_add(CK_ASSISTANT, text, NULL, time, 0);
+            chat_add(CK_PLAN, text, NULL, time, 0);
+        }
+        return;
+    }
+
+    if (strcmp(type, "approval_request") == 0) {
+        char *prompt = tok_unescape(js, obj_get(js, t, n, obj, "prompt"));
+        char *reason = tok_unescape(js, obj_get(js, t, n, obj, "reason"));
+        char *text = prompt && prompt[0] ? prompt : reason;
+        if (!text || !text[0]) {
+            free(prompt);
+            free(reason);
+            text = strdup("The agent needs your approval.");
+            reason = NULL;
+        } else if (text == prompt) {
+            reason = reason && reason[0] ? reason : (free(reason), NULL);
+        } else {
+            prompt = (free(prompt), NULL);
+        }
+        int before = chat_count;
+        chat_add(CK_APPROVAL, text, reason, time, 0);
+        if (chat_count > before) {
+            chat_item *it = &chat_items[before];
+            tok_str(js, obj_get(js, t, n, obj, "requestId"), it->request_id,
+                    sizeof(it->request_id));
+            jsmntok_t *opts = obj_get(js, t, n, obj, "options");
+            if (opts && opts->type == JSMN_ARRAY) {
+                int oi = (int)(opts - t);
+                for (int i = oi + 1; i < n && t[i].start < opts->end &&
+                                    it->option_count < 4; i++) {
+                    if (t[i].parent != oi || t[i].type != JSMN_OBJECT)
+                        continue;
+                    char label[80] = "", decision[24] = "";
+                    tok_str(js, obj_get(js, t, n, i, "label"), label, sizeof(label));
+                    tok_str(js, obj_get(js, t, n, i, "decision"), decision,
+                            sizeof(decision));
+                    if (!label[0] || !decision[0])
+                        continue;
+                    copy_text(it->options[it->option_count], sizeof(it->options[0]), label);
+                    copy_text(it->option_ids[it->option_count], sizeof(it->option_ids[0]),
+                              decision);
+                    it->option_count++;
+                }
+            }
+            if (it->option_count == 0) {
+                copy_text(it->options[0], sizeof(it->options[0]), "Approve");
+                copy_text(it->option_ids[0], sizeof(it->option_ids[0]), "accept");
+                copy_text(it->options[1], sizeof(it->options[1]), "Deny");
+                copy_text(it->option_ids[1], sizeof(it->option_ids[1]), "decline");
+                it->option_count = 2;
+            }
+        }
+        return;
+    }
+
+    if (strcmp(type, "user_input_request") == 0) {
+        jsmntok_t *qa = obj_get(js, t, n, obj, "questionAnswer");
+        int answered = qa && qa->type == JSMN_OBJECT;
+        jsmntok_t *qs = obj_get(js, t, n, obj, "questions");
+        if (!qs || qs->type != JSMN_ARRAY)
+            return;
+        int qi = (int)(qs - t);
+        int qobj = -1;
+        for (int i = qi + 1; i < n && t[i].start < qs->end; i++)
+            if (t[i].parent == qi && t[i].type == JSMN_OBJECT) {
+                qobj = i;
+                break;
+            }
+        if (qobj < 0)
+            return;
+        char *question = tok_unescape(js, obj_get(js, t, n, qobj, "question"));
+        char *header = tok_unescape(js, obj_get(js, t, n, qobj, "header"));
+        char *text = question && question[0] ? question : header;
+        if (!text || !text[0]) {
+            free(question);
+            free(header);
+            text = strdup("The agent has a question.");
+        } else if (text == question) {
+            free(header);
+        } else {
+            free(question);
+        }
+        int before = chat_count;
+        char detail[320] = "";
+        if (answered) {
+            jsmntok_t *answers = obj_get(js, t, n, (int)(qa - t), "answers");
+            char *ans = NULL;
+            if (answers && answers->type == JSMN_OBJECT) {
+                int ai = (int)(answers - t);
+                for (int i = ai + 1; i < n && t[i].start < answers->end; i++)
+                    if (t[i].parent == ai && t[i].type == JSMN_STRING) {
+                        ans = tok_unescape(js, &t[i]);
+                        break;
+                    }
+            }
+            if (ans && ans[0])
+                snprintf(detail, sizeof(detail), "Answered: %s", ans);
+            else
+                copy_text(detail, sizeof(detail), "Answered");
+            free(ans);
+        }
+        chat_add(CK_QUESTION, text, detail[0] ? strdup(detail) : NULL, time, 0);
+        if (chat_count > before) {
+            chat_item *it = &chat_items[before];
+            tok_str(js, obj_get(js, t, n, obj, "requestId"), it->request_id,
+                    sizeof(it->request_id));
+            tok_str(js, obj_get(js, t, n, qobj, "id"), it->question_id,
+                    sizeof(it->question_id));
+            if (answered)
+                return;
+            jsmntok_t *multi = obj_get(js, t, n, qobj, "multiSelect");
+            it->multi_select = multi && multi->type == JSMN_PRIMITIVE &&
+                               (multi->end - multi->start) == 4 &&
+                               strncmp(js + multi->start, "true", 4) == 0;
+            jsmntok_t *custom = obj_get(js, t, n, qobj, "allowCustomAnswer");
+            it->allow_custom = !custom || (custom->type == JSMN_PRIMITIVE &&
+                                           (custom->end - custom->start) == 4 &&
+                                           strncmp(js + custom->start, "true", 4) == 0);
+            jsmntok_t *opts = obj_get(js, t, n, qobj, "options");
+            if (opts && opts->type == JSMN_ARRAY) {
+                int oi = (int)(opts - t);
+                for (int i = oi + 1; i < n && t[i].start < opts->end &&
+                                    it->option_count < 4; i++) {
+                    if (t[i].parent != oi || t[i].type != JSMN_OBJECT)
+                        continue;
+                    char label[80] = "", value[40] = "";
+                    tok_str(js, obj_get(js, t, n, i, "label"), label, sizeof(label));
+                    tok_str(js, obj_get(js, t, n, i, "value"), value, sizeof(value));
+                    if (!label[0])
+                        continue;
+                    copy_text(it->options[it->option_count], sizeof(it->options[0]), label);
+                    copy_text(it->option_ids[it->option_count], sizeof(it->option_ids[0]),
+                              value[0] ? value : label);
+                    it->option_count++;
+                }
+            }
         }
         return;
     }
@@ -2007,6 +2331,7 @@ static int http_post_api(const char *url, const char *body, char *out, size_t ca
 static void fetch_transcript(const char *thread_id)
 {
     chat_clear();
+    active_run_id[0] = 0;
     chat_state = 0;
     chat_error[0] = 0;
     chat_status[0] = 0;
@@ -2043,7 +2368,7 @@ static void fetch_transcript(const char *thread_id)
         return;
     }
 
-    const int max_tokens = 400000;
+    const int max_tokens = 800000;
     jsmntok_t *t = (jsmntok_t *)malloc(sizeof(jsmntok_t) * (size_t)max_tokens);
     if (!t) {
         free(body);
@@ -2322,13 +2647,12 @@ static int ws_open(CURL *curl, const char *host, const char *path, char *err,
     return 1;
 }
 
-/* A one-shot WebSocket call: ticket, TLS upgrade, dispatch, read the Exit. */
-static int ws_dispatch_message(const char *thread_id, const char *text, char *message_id,
-                               size_t message_id_size, char *err, size_t err_size)
+/* Open a ticket, upgrade, send one request, and read the Exit frame. */
+static int ws_exchange(const char *request, char *reply, size_t reply_cap, char *err,
+                       size_t err_size)
 {
-    message_id[0] = 0;
+    reply[0] = 0;
     err[0] = 0;
-    char request[8192];
     char *out = (char *)malloc(65536);
     if (!out) {
         copy_text(err, err_size, "not enough memory");
@@ -2385,43 +2709,17 @@ static int ws_dispatch_message(const char *thread_id, const char *text, char *me
         curl_easy_cleanup(curl);
         return 0;
     }
-
-    char command_id[40], new_message_id[40];
-    make_uuid(command_id);
-    make_uuid(new_message_id);
-    copy_text(message_id, message_id_size, new_message_id);
-    size_t esc_size = strlen(text) * 6 + 256;
-    char *escaped = (char *)malloc(esc_size);
-    if (!escaped) {
-        snprintf(err, err_size, "not enough memory");
-        curl_easy_cleanup(curl);
-        return 0;
-    }
-    json_escape(text, escaped, esc_size);
-    snprintf(request, sizeof(request),
-             "{\"_tag\":\"Request\",\"id\":\"1\","
-             "\"tag\":\"orchestration.dispatchCommand\",\"payload\":{"
-             "\"type\":\"message.dispatch\",\"commandId\":\"%s\","
-             "\"createdBy\":\"user\",\"creationSource\":\"mobile\","
-             "\"threadId\":\"%s\",\"messageId\":\"%s\",\"text\":\"%s\","
-             "\"attachments\":[],\"dispatchMode\":{\"type\":\"start_immediately\"}},"
-             "\"headers\":[]}",
-             command_id, thread_id, new_message_id, escaped);
-    free(escaped);
-
     if (!ws_send_frame(curl, 1, request, strlen(request))) {
-        snprintf(err, err_size, "the message did not leave the reader");
+        snprintf(err, err_size, "the request did not leave the reader");
         curl_easy_cleanup(curl);
         return 0;
     }
 
     char rbuf[65536];
-    char accum[65536];
     size_t used = 0;
-    size_t accum_len = 0;
-    int success = 0;
+    size_t out_len = 0;
     int answered = 0;
-    time_t deadline = time(NULL) + 25;
+    time_t deadline = time(NULL) + 30;
     while (!answered && time(NULL) < deadline) {
         int progress = 1;
         while (progress && !answered) {
@@ -2461,30 +2759,22 @@ static int ws_dispatch_message(const char *thread_id, const char *text, char *me
                 answered = 1;
                 copy_text(err, err_size, "the server closed the socket");
             } else if (opcode == 1 || opcode == 0) {
-                if (accum_len + len < sizeof(accum)) {
-                    memcpy(accum + accum_len, pay, len);
-                    accum_len += len;
-                    accum[accum_len] = 0;
+                if (out_len + len >= reply_cap) {
+                    answered = 1;
+                    copy_text(err, err_size, "the socket answer is too long");
+                } else {
+                    memcpy(reply + out_len, pay, len);
+                    out_len += len;
+                    reply[out_len] = 0;
                 }
-                if (fin) {
-                    if (strstr(accum, "\"Exit\"") &&
-                        strstr(accum, "\"requestId\":\"1\"")) {
+                if (fin && !answered) {
+                    if (strstr(reply, "\"Exit\"") &&
+                        strstr(reply, "\"requestId\":\"1\"")) {
                         answered = 1;
-                        if (strstr(accum, "\"exit\":{\"_tag\":\"Success\"")) {
-                            success = 1;
-                        } else {
-                            jsmntok_t et[2048];
-                            int ec = json_parse(accum, et);
-                            char msg[200] = "";
-                            if (ec > 0)
-                                json_string(accum, et, ec, "message", msg, sizeof(msg));
-                            if (msg[0])
-                                snprintf(err, err_size, "%s", msg);
-                            else
-                                copy_text(err, err_size, "the server refused the message");
-                        }
+                    } else {
+                        out_len = 0;
+                        reply[0] = 0;
                     }
-                    accum_len = 0;
                 }
             }
             memmove(rbuf, rbuf + h + len, used - (h + len));
@@ -2494,7 +2784,7 @@ static int ws_dispatch_message(const char *thread_id, const char *text, char *me
         if (answered)
             break;
         if (used > sizeof(rbuf) - 8192) {
-            copy_text(err, err_size, "the socket reply is too long");
+            copy_text(err, err_size, "the socket answer is too long");
             break;
         }
         size_t got = 0;
@@ -2507,16 +2797,176 @@ static int ws_dispatch_message(const char *thread_id, const char *text, char *me
         }
         used += got;
     }
-    if (!answered && !err[0])
-        copy_text(err, err_size, "the server did not answer in time");
     ws_send_frame(curl, 8, "", 0);
     curl_easy_cleanup(curl);
 
-    if (success)
-        return 1;
-    if (!err[0])
-        copy_text(err, err_size, "the server did not accept the message");
-    return 0;
+    if (!answered) {
+        if (!err[0])
+            copy_text(err, err_size, "the server did not answer in time");
+        return 0;
+    }
+    if (!strstr(reply, "\"exit\":{\"_tag\":\"Success\"")) {
+        jsmntok_t et[2048];
+        int ec = json_parse(reply, et);
+        char msg[220] = "";
+        if (ec > 0)
+            json_string(reply, et, ec, "message", msg, sizeof(msg));
+        if (msg[0])
+            snprintf(err, err_size, "%s", msg);
+        else
+            copy_text(err, err_size, "the server refused the command");
+        return 0;
+    }
+    return 1;
+}
+
+/* Archived threads leave the normal shell. Load them through the RPC. */
+static void fetch_archived(void)
+{
+    for (int i = 0; i < local_archived_count && thread_count < MAX_THREADS; i++) {
+        int dup = 0;
+        for (int j = 0; j < thread_count; j++)
+            if (strcmp(threads[j].id, local_archived[i].id) == 0) {
+                dup = 1;
+                break;
+            }
+        if (!dup)
+            threads[thread_count++] = local_archived[i];
+    }
+    char request[256];
+    snprintf(request, sizeof(request),
+             "{\"_tag\":\"Request\",\"id\":\"1\","
+             "\"tag\":\"orchestration.getArchivedShellSnapshot\","
+             "\"payload\":{},\"headers\":[]}");
+    const size_t cap = 2 * 1024 * 1024;
+    char *body = (char *)malloc(cap);
+    char err[160];
+    if (!body)
+        return;
+    if (!ws_exchange(request, body, cap, err, sizeof(err))) {
+        free(body);
+        return;
+    }
+    const int max_tokens = 200000;
+    jsmntok_t *t = (jsmntok_t *)malloc(sizeof(jsmntok_t) * (size_t)max_tokens);
+    if (!t) {
+        free(body);
+        return;
+    }
+    jsmn_parser parser;
+    jsmn_init(&parser);
+    int n = jsmn_parse(&parser, body, strlen(body), t, max_tokens);
+    if (n < 1) {
+        free(t);
+        free(body);
+        return;
+    }
+    jsmntok_t *ta = find_key(body, t, n, "threads");
+    if (ta && ta->type == JSMN_ARRAY) {
+        int ai = (int)(ta - t);
+        for (int i = ai + 1; i < n && t[i].start < ta->end && thread_count < MAX_THREADS; i++) {
+            if (t[i].parent != ai || t[i].type != JSMN_OBJECT)
+                continue;
+            thread_row *r = &threads[thread_count];
+            memset(r, 0, sizeof(*r));
+            jsmntok_t *id = obj_get(body, t, n, i, "id");
+            jsmntok_t *title = obj_get(body, t, n, i, "title");
+            jsmntok_t *pid = obj_get(body, t, n, i, "projectId");
+            jsmntok_t *upd = obj_get(body, t, n, i, "updatedAt");
+            jsmntok_t *set = obj_get(body, t, n, i, "settledAt");
+            jsmntok_t *sno = obj_get(body, t, n, i, "snoozedUntil");
+            jsmntok_t *pin = obj_get(body, t, n, i, "pinnedAt");
+            jsmntok_t *done_run = obj_get(body, t, n, i, "latestRunCompletedAt");
+            jsmntok_t *status = obj_get(body, t, n, i, "status");
+            jsmntok_t *arun = obj_get(body, t, n, i, "activityRunStatus");
+            jsmntok_t *start = obj_get(body, t, n, i, "activityRunStartedAt");
+            jsmntok_t *lstart = obj_get(body, t, n, i, "latestRunStartedAt");
+            if (!tok_str(body, id, r->id, sizeof(r->id)))
+                continue;
+            int dup = 0;
+            for (int j = 0; j < thread_count; j++)
+                if (strcmp(threads[j].id, r->id) == 0) {
+                    dup = 1;
+                    break;
+                }
+            if (dup)
+                continue;
+            tok_str(body, title, r->title, sizeof(r->title));
+            tok_str(body, pid, r->project_id, sizeof(r->project_id));
+            tok_str(body, upd, r->updated, sizeof(r->updated));
+            r->settled = set && set->type == JSMN_STRING;
+            r->snoozed = sno && sno->type == JSMN_STRING;
+            r->pinned = pin && pin->type == JSMN_STRING;
+            r->archived = 1;
+            r->completed_run = done_run && done_run->type == JSMN_STRING;
+            char st[32] = "", ar[32] = "";
+            tok_str(body, status, st, sizeof(st));
+            tok_str(body, arun, ar, sizeof(ar));
+            r->working = strcmp(st, "running") == 0 || strcmp(ar, "running") == 0;
+            if (!tok_str(body, start, r->started, sizeof(r->started)))
+                tok_str(body, lstart, r->started, sizeof(r->started));
+            copy_text(r->project, sizeof(r->project), project_title(r->project_id));
+            copy_text(r->machine, sizeof(r->machine), app.label[0] ? app.label : "server");
+            thread_count++;
+        }
+    }
+    free(t);
+    free(body);
+}
+
+static int ws_run_payload(const char *payload, char *err, size_t err_size)
+{
+    size_t len = strlen(payload) + 256;
+    char *request = (char *)malloc(len);
+    char *reply = (char *)malloc(65536);
+    if (!request || !reply) {
+        free(request);
+        free(reply);
+        copy_text(err, err_size, "not enough memory");
+        return 0;
+    }
+    snprintf(request, len,
+             "{\"_tag\":\"Request\",\"id\":\"1\","
+             "\"tag\":\"orchestration.dispatchCommand\",\"payload\":%s,\"headers\":[]}",
+             payload);
+    int ok = ws_exchange(request, reply, 65536, err, err_size);
+    free(request);
+    free(reply);
+    return ok;
+}
+
+static int ws_dispatch_message(const char *thread_id, const char *text, char *message_id,
+                               size_t message_id_size, char *err, size_t err_size)
+{
+    message_id[0] = 0;
+    char command_id[40], new_message_id[40];
+    make_uuid(command_id);
+    make_uuid(new_message_id);
+    copy_text(message_id, message_id_size, new_message_id);
+    size_t esc_size = strlen(text) * 6 + 256;
+    char *escaped = (char *)malloc(esc_size);
+    if (!escaped) {
+        copy_text(err, err_size, "not enough memory");
+        return 0;
+    }
+    json_escape(text, escaped, esc_size);
+    size_t payload_size = esc_size + 640;
+    char *payload = (char *)malloc(payload_size);
+    if (!payload) {
+        free(escaped);
+        copy_text(err, err_size, "not enough memory");
+        return 0;
+    }
+    snprintf(payload, payload_size,
+             "{\"type\":\"message.dispatch\",\"commandId\":\"%s\","
+             "\"createdBy\":\"user\",\"creationSource\":\"mobile\","
+             "\"threadId\":\"%s\",\"messageId\":\"%s\",\"text\":\"%s\","
+             "\"attachments\":[],\"dispatchMode\":{\"type\":\"start_immediately\"}}",
+             command_id, thread_id, new_message_id, escaped);
+    free(escaped);
+    int ok = ws_run_payload(payload, err, err_size);
+    free(payload);
+    return ok;
 }
 
 static void close_thread(void)
@@ -2598,6 +3048,366 @@ static void open_composer_keyboard(void)
     copy_text(composer_buf, sizeof(composer_buf), "");
     OpenKeyboard("Write a message", composer_buf, sizeof(composer_buf) - 1, 0,
                  composer_done);
+}
+
+/* ------------------------------------------------------------------ */
+/* Thread actions and press and hold                                  */
+/* ------------------------------------------------------------------ */
+
+static long now_ms(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (long)ts.tv_sec * 1000L + ts.tv_nsec / 1000000L;
+}
+
+static void snooze_until(int choice, char *out, size_t size)
+{
+    time_t now = time(NULL);
+    time_t wake = now;
+    struct tm tm;
+    localtime_r(&now, &tm);
+    if (choice == 1) {
+        wake = now + 3600;
+    } else {
+        if (choice == 2) {
+            tm.tm_hour = 20;
+            tm.tm_min = 0;
+            tm.tm_sec = 0;
+            wake = mktime(&tm);
+            if (wake <= now) {
+                tm.tm_hour = 23;
+                wake = mktime(&tm);
+            }
+            if (wake <= now) {
+                tm.tm_mday += 1;
+                tm.tm_hour = 9;
+                wake = mktime(&tm);
+            }
+        } else if (choice == 3) {
+            tm.tm_mday += 1;
+            tm.tm_hour = 9;
+            tm.tm_min = 0;
+            tm.tm_sec = 0;
+            wake = mktime(&tm);
+        } else {
+            int add = (1 - tm.tm_wday + 7) % 7;
+            if (add == 0)
+                add = 7;
+            tm.tm_mday += add;
+            tm.tm_hour = 9;
+            tm.tm_min = 0;
+            tm.tm_sec = 0;
+            wake = mktime(&tm);
+        }
+    }
+    struct tm utc;
+    gmtime_r(&wake, &utc);
+    strftime(out, size, "%Y-%m-%dT%H:%M:%SZ", &utc);
+}
+
+static void thread_do_action(int action, int index);
+
+static int thread_build_payload(int action, int index, char *payload, size_t cap,
+                                char *err, size_t err_size)
+{
+    if (index < 0 || index >= thread_count) {
+        copy_text(err, err_size, "the thread is no longer in the list");
+        return 0;
+    }
+    thread_row *r = &threads[index];
+    char cid[40];
+    make_uuid(cid);
+    if (action == ACT_RENAME) {
+        char title[1200];
+        json_escape(sheet_rename, title, sizeof(title));
+        snprintf(payload, cap,
+                 "{\"type\":\"thread.metadata.update\",\"commandId\":\"%s\","
+                 "\"threadId\":\"%s\",\"title\":\"%s\"}",
+                 cid, r->id, title);
+        return 1;
+    }
+    if (action == ACT_SNOOZE_1H || action == ACT_SNOOZE_TONIGHT ||
+        action == ACT_SNOOZE_TOMORROW || action == ACT_SNOOZE_WEEK) {
+        int choice = action == ACT_SNOOZE_1H ? 1
+                     : action == ACT_SNOOZE_TONIGHT ? 2
+                     : action == ACT_SNOOZE_TOMORROW ? 3
+                                                    : 4;
+        char when[40];
+        snooze_until(choice, when, sizeof(when));
+        snprintf(payload, cap,
+                 "{\"type\":\"thread.snooze\",\"commandId\":\"%s\","
+                 "\"threadId\":\"%s\",\"snoozedUntil\":\"%s\"}",
+                 cid, r->id, when);
+        return 1;
+    }
+    const char *type = NULL;
+    switch (action) {
+    case ACT_PIN: type = "thread.pin"; break;
+    case ACT_UNPIN: type = "thread.unpin"; break;
+    case ACT_SETTLE: type = "thread.settle"; break;
+    case ACT_UNSETTLE: type = "thread.unsettle"; break;
+    case ACT_UNSNOOZE: type = "thread.unsnooze"; break;
+    case ACT_MARK_UNREAD: type = "thread.mark-unread"; break;
+    case ACT_ARCHIVE: type = "thread.archive"; break;
+    case ACT_UNARCHIVE: type = "thread.unarchive"; break;
+    case ACT_DELETE_CONFIRM: type = "thread.delete"; break;
+    default: break;
+    }
+    if (!type) {
+        copy_text(err, err_size, "unknown thread action");
+        return 0;
+    }
+    if (action == ACT_UNSETTLE || action == ACT_UNSNOOZE)
+        snprintf(payload, cap,
+                 "{\"type\":\"%s\",\"commandId\":\"%s\",\"threadId\":\"%s\","
+                 "\"reason\":\"user\"}",
+                 type, cid, r->id);
+    else
+        snprintf(payload, cap,
+                 "{\"type\":\"%s\",\"commandId\":\"%s\",\"threadId\":\"%s\"}",
+                 type, cid, r->id);
+    return 1;
+}
+
+static const char *action_done_text(int action)
+{
+    switch (action) {
+    case ACT_PIN: return "Thread pinned.";
+    case ACT_UNPIN: return "Thread unpinned.";
+    case ACT_SETTLE: return "Thread settled.";
+    case ACT_UNSETTLE: return "Thread un-settled.";
+    case ACT_UNSNOOZE: return "Thread woken.";
+    case ACT_RENAME: return "Thread renamed.";
+    case ACT_MARK_UNREAD: return "Thread marked unread.";
+    case ACT_ARCHIVE: return "Thread archived.";
+    case ACT_UNARCHIVE: return "Thread unarchived.";
+    case ACT_DELETE_CONFIRM: return "Thread deleted.";
+    case ACT_SNOOZE_1H:
+    case ACT_SNOOZE_TONIGHT:
+    case ACT_SNOOZE_TOMORROW:
+    case ACT_SNOOZE_WEEK: return "Thread snoozed.";
+    default: return "Done.";
+    }
+}
+
+static void thread_do_action(int action, int index)
+{
+    if (sheet_id[0]) {
+        for (int i = 0; i < thread_count; i++)
+            if (strcmp(threads[i].id, sheet_id) == 0) {
+                index = i;
+                break;
+            }
+    }
+    char payload[2048];
+    char err[240] = "";
+    if (!thread_build_payload(action, index, payload, sizeof(payload), err, sizeof(err))) {
+        if (app.status == ST_ACTIONS)
+            copy_text(sheet_error, sizeof(sheet_error), err);
+        else {
+            copy_text(list_toast, sizeof(list_toast), err);
+            list_toast_error = 1;
+        }
+        redraw();
+        return;
+    }
+    int ok = ws_run_payload(payload, err, sizeof(err));
+    if (!ok) {
+        if (app.status == ST_ACTIONS)
+            copy_text(sheet_error, sizeof(sheet_error), err);
+        else {
+            copy_text(list_toast, sizeof(list_toast), err);
+            list_toast_error = 1;
+        }
+        redraw();
+        return;
+    }
+    if (action == ACT_ARCHIVE && index >= 0 && index < thread_count) {
+        if (local_archived_count < MAX_LOCAL_ARCHIVED) {
+            local_archived[local_archived_count] = threads[index];
+            local_archived[local_archived_count].archived = 1;
+            local_archived_count++;
+        }
+    } else if (action == ACT_UNARCHIVE && index >= 0 && index < thread_count) {
+        for (int i = 0; i < local_archived_count; i++)
+            if (strcmp(local_archived[i].id, threads[index].id) == 0) {
+                local_archived[i] = local_archived[local_archived_count - 1];
+                local_archived_count--;
+                break;
+            }
+    }
+    app.status = ST_CONNECTED;
+    sheet_thread = -1;
+    sheet_page = 0;
+    fetch_threads();
+    copy_text(list_toast, sizeof(list_toast), action_done_text(action));
+    list_toast_error = 0;
+    redraw();
+    SetWeakTimer("toast", toast_tick, 4000);
+}
+
+static void toast_tick(void)
+{
+    if (!list_toast[0])
+        return;
+    list_toast[0] = 0;
+    redraw();
+}
+
+static void open_actions(int index)
+{
+    if (index < 0 || index >= thread_count)
+        return;
+    sheet_thread = index;
+    copy_text(sheet_id, sizeof(sheet_id), threads[index].id);
+    sheet_page = 0;
+    sheet_error[0] = 0;
+    app.status = ST_ACTIONS;
+    redraw();
+}
+
+static void close_actions(void)
+{
+    app.status = ST_CONNECTED;
+    sheet_thread = -1;
+    sheet_page = 0;
+    sheet_error[0] = 0;
+    redraw();
+}
+
+static void rename_done(char *text)
+{
+    if (!text || !text[0] || sheet_thread < 0 ||
+        (sheet_thread < thread_count && strcmp(text, threads[sheet_thread].title) == 0)) {
+        sheet_page = 0;
+        sheet_error[0] = 0;
+        redraw();
+        return;
+    }
+    char tmp[200];
+    copy_text(tmp, sizeof(tmp), text);
+    copy_text(sheet_rename, sizeof(sheet_rename), tmp);
+    thread_do_action(ACT_RENAME, sheet_thread);
+}
+
+static void open_rename_keyboard(void)
+{
+    if (sheet_thread < 0 || sheet_thread >= thread_count)
+        return;
+    copy_text(sheet_rename, sizeof(sheet_rename), threads[sheet_thread].title);
+    OpenKeyboard("Rename thread", sheet_rename, sizeof(sheet_rename) - 1, 0, rename_done);
+}
+
+static int isqrt_int(int v)
+{
+    int r = 0;
+    while ((r + 1) * (r + 1) <= v)
+        r++;
+    return r;
+}
+
+static void draw_hold_circle(int pct)
+{
+    int r = hold_r;
+    int size = 2 * r + 4;
+    FillArea(hold_cx - r - 2, hold_cy - r - 2, size, size, COL_BG);
+    DrawCircle(hold_cx, hold_cy, r, COL_FG);
+    DrawCircle(hold_cx, hold_cy, r - 2, COL_BG);
+    int inner = r - 3;
+    int fill = (2 * inner) * pct / 100;
+    for (int i = 0; i < fill; i++) {
+        int dy = inner - i;
+        int half = isqrt_int(inner * inner - dy * dy);
+        DrawLine(hold_cx - half, hold_cy + dy, hold_cx + half, hold_cy + dy, COL_FG);
+    }
+    PartialUpdate(hold_cx - r - 4, hold_cy - r - 4, size + 8, size + 8);
+}
+
+static void hold_tick(void);
+
+static void start_hold(int action, int index, int cx, int cy, int r, int ox, int oy)
+{
+    hold_active = 1;
+    hold_action = action;
+    hold_thread = index;
+    hold_cx = cx;
+    hold_cy = cy;
+    hold_r = r;
+    hold_origin_x = ox;
+    hold_origin_y = oy;
+    hold_start_ms = now_ms();
+    draw_hold_circle(0);
+    SetWeakTimer("holdtick", hold_tick, 40);
+}
+
+static void cancel_hold(void)
+{
+    if (!hold_active)
+        return;
+    hold_active = 0;
+    int size = 2 * hold_r + 4;
+    FillArea(hold_cx - hold_r - 2, hold_cy - hold_r - 2, size, size, COL_BG);
+    PartialUpdate(hold_cx - hold_r - 4, hold_cy - hold_r - 4, size + 8, size + 8);
+}
+
+static void hold_tick(void)
+{
+    if (!hold_active)
+        return;
+    long elapsed = now_ms() - hold_start_ms;
+    int pct = (int)(elapsed * 100 / 1500);
+    if (pct >= 100) {
+        int action = hold_action;
+        int index = hold_thread;
+        hold_active = 0;
+        hold_fired = 1;
+        if (action == ACT_SHEET)
+            open_actions(index);
+        else
+            thread_do_action(action, index);
+        return;
+    }
+    draw_hold_circle(pct);
+    SetWeakTimer("holdtick", hold_tick, 40);
+}
+
+/* Return 1 when this point starts a hold. */
+static int touch_hold_start(int x, int y)
+{
+    if (app.status == ST_CONNECTED && app.threads_loaded) {
+        for (int k = 0; k < card_count; k++) {
+            int cy = card_y[k];
+            int ch = card_h[k];
+            if (!inside(x, y, 24, cy, 710, ch))
+                continue;
+            if (ch == 150 && inside(x, y, 455, cy + 102, 125, 46)) {
+                start_hold(ACT_SNOOZE_1H, card_thread[k], 710, cy + 80, 16, x, y);
+                return 1;
+            }
+            if (ch == 150 && inside(x, y, 580, cy + 102, 130, 46)) {
+                start_hold(ACT_SETTLE, card_thread[k], 710, cy + 80, 16, x, y);
+                return 1;
+            }
+            if (ch == 150 && inside(x, y, 44, cy + 20, 46, 46))
+                return 0;
+            start_hold(ACT_SHEET, card_thread[k], 710, cy + 80, 16, x, y);
+            return 1;
+        }
+        return 0;
+    }
+    if (app.status == ST_ACTIONS) {
+        for (int i = 0; i < sheet_row_count; i++) {
+            if (!inside(x, y, 24, sheet_row_y[i], 710, sheet_row_h[i]))
+                continue;
+            if (!sheet_row_hold[i])
+                return 0;
+            start_hold(sheet_row_action[i], sheet_thread, 700, sheet_row_y[i] + 29, 18,
+                       x, y);
+            return 1;
+        }
+    }
+    return 0;
 }
 
 static ibitmap *load_icon_one(const char *dir, const char *name,
@@ -2831,6 +3641,137 @@ static void draw_topbar(void)
     draw_icon(IC_SETTINGS, 698, 32, 36);
 }
 
+static char question_buf[500];
+
+static void thread_after_command(const char *ok_text, const char *err)
+{
+    if (err && err[0]) {
+        snprintf(chat_status, sizeof(chat_status), "Not sent: %s.", err);
+        redraw();
+        return;
+    }
+    copy_text(chat_status, sizeof(chat_status), ok_text);
+    fetch_transcript(cur_thread.id);
+    copy_text(chat_status, sizeof(chat_status), ok_text);
+    redraw();
+}
+
+static void thread_respond_approval(const char *request_id, const char *decision)
+{
+    char cid[40];
+    make_uuid(cid);
+    char payload[800];
+    snprintf(payload, sizeof(payload),
+             "{\"type\":\"runtime-request.respond\",\"commandId\":\"%s\","
+             "\"threadId\":\"%s\",\"requestId\":\"%s\",\"decision\":\"%s\"}",
+             cid, cur_thread.id, request_id, decision);
+    char err[220] = "";
+    int ok = ws_run_payload(payload, err, sizeof(err));
+    thread_after_command(ok ? "Approval sent." : NULL, ok ? NULL : err);
+}
+
+static void thread_respond_answer(const char *request_id, const char *question_id,
+                                  const char *answer)
+{
+    char cid[40];
+    make_uuid(cid);
+    char esc[700];
+    json_escape(answer, esc, sizeof(esc));
+    char payload[1400];
+    snprintf(payload, sizeof(payload),
+             "{\"type\":\"runtime-request.respond\",\"commandId\":\"%s\","
+             "\"threadId\":\"%s\",\"requestId\":\"%s\",\"answers\":{\"%s\":\"%s\"}}",
+             cid, cur_thread.id, request_id, question_id, esc);
+    char err[220] = "";
+    int ok = ws_run_payload(payload, err, sizeof(err));
+    thread_after_command(ok ? "Answer sent." : NULL, ok ? NULL : err);
+}
+
+static void thread_retry(const char *run_id)
+{
+    char cid[40];
+    make_uuid(cid);
+    char payload[800];
+    snprintf(payload, sizeof(payload),
+             "{\"type\":\"prepared-run.retry\",\"commandId\":\"%s\","
+             "\"threadId\":\"%s\",\"runId\":\"%s\"}",
+             cid, cur_thread.id, run_id);
+    char err[220] = "";
+    int ok = ws_run_payload(payload, err, sizeof(err));
+    thread_after_command(ok ? "Retry requested." : NULL, ok ? NULL : err);
+}
+
+static void thread_stop(void)
+{
+    if (!active_run_id[0]) {
+        copy_text(chat_status, sizeof(chat_status), "No active run to stop.");
+        redraw();
+        return;
+    }
+    char cid[40];
+    make_uuid(cid);
+    char payload[800];
+    snprintf(payload, sizeof(payload),
+             "{\"type\":\"run.interrupt\",\"commandId\":\"%s\","
+             "\"threadId\":\"%s\",\"runId\":\"%s\",\"holdQueue\":true}",
+             cid, cur_thread.id, active_run_id);
+    char err[220] = "";
+    int ok = ws_run_payload(payload, err, sizeof(err));
+    thread_after_command(ok ? "Stop requested." : NULL, ok ? NULL : err);
+}
+
+static void answer_done(char *text)
+{
+    if (!text || !text[0]) {
+        redraw();
+        return;
+    }
+    thread_respond_answer(pending_request_id, pending_question_id, text);
+}
+
+static void open_answer_keyboard(const char *request_id, const char *question_id)
+{
+    copy_text(pending_request_id, sizeof(pending_request_id), request_id);
+    copy_text(pending_question_id, sizeof(pending_question_id), question_id);
+    copy_text(question_buf, sizeof(question_buf), "");
+    OpenKeyboard("Type an answer", question_buf, sizeof(question_buf) - 1, 0,
+                 answer_done);
+}
+
+static void add_chat_zone(chat_zone_kind kind, int x, int y, int w, int h,
+                          const char *request, const char *value, const char *qid,
+                          const char *run)
+{
+    if (chat_zone_count >= 48)
+        return;
+    chat_zone *z = &chat_zones[chat_zone_count++];
+    memset(z, 0, sizeof(*z));
+    z->kind = kind;
+    z->x = x;
+    z->y = y;
+    z->w = w;
+    z->h = h;
+    if (request)
+        copy_text(z->request_id, sizeof(z->request_id), request);
+    if (value)
+        copy_text(z->value, sizeof(z->value), value);
+    if (qid)
+        copy_text(z->question_id, sizeof(z->question_id), qid);
+    if (run)
+        copy_text(z->run_id, sizeof(z->run_id), run);
+}
+
+static void draw_attachment_line(const char *s, int x, int y, int width)
+{
+    if (!s || !s[0])
+        return;
+    draw_icon_soft(IC_PAPERCLIP, x, y + 2, 18);
+    SetFont(font_small, COL_2);
+    char fit[420];
+    fit_text(s, width - 26, fit, sizeof(fit));
+    DrawTextRect(x + 26, y, width - 26, 22, fit, ALIGN_LEFT | VALIGN_TOP);
+}
+
 static void draw_chat_item(chat_item *item, int y)
 {
     int w = ScreenWidth();
@@ -2848,6 +3789,10 @@ static void draw_chat_item(chat_item *item, int y)
         DrawTextRect(bx + 16, y + 10, bw - 32, 22, label, ALIGN_LEFT | VALIGN_TOP);
         draw_wrapped(item->text, font_body, COL_FG, bx + 16, y + 36, bw - 32, 30,
                      y + item->height - 8);
+        if (item->detail && item->detail[0]) {
+            int th = text_height(item->text, font_body, bw - 32, 30);
+            draw_attachment_line(item->detail, bx + 16, y + 36 + th + 2, bw - 32);
+        }
         return;
     }
     if (item->kind == CK_ASSISTANT) {
@@ -2860,6 +3805,10 @@ static void draw_chat_item(chat_item *item, int y)
         DrawTextRect(32, y + 2, w - 64, 22, label, ALIGN_LEFT | VALIGN_TOP);
         draw_wrapped(item->text, font_body, COL_FG, 32, y + 26, w - 64, 30,
                      y + item->height);
+        if (item->detail && item->detail[0]) {
+            int th = text_height(item->text, font_body, w - 64, 30);
+            draw_attachment_line(item->detail, 32, y + 26 + th + 2, w - 64);
+        }
         return;
     }
     if (item->kind == CK_TOOL) {
@@ -2894,6 +3843,77 @@ static void draw_chat_item(chat_item *item, int y)
         DrawTextRect(76, y + 10, 620, 22, "Error", ALIGN_LEFT | VALIGN_TOP);
         draw_wrapped(item->text, font_body, COL_FG, 76, y + 38, 620, 28,
                      y + item->height - 8);
+        if (item->can_retry) {
+            int th = text_height(item->text, font_body, 620, 28);
+            int by = y + 38 + th + 8;
+            draw_button(76, by, 160, 40, "Retry");
+            add_chat_zone(CZ_RETRY, 76, by, 160, 40, NULL, NULL, NULL, item->run_id);
+        }
+        return;
+    }
+    if (item->kind == CK_PLAN) {
+        draw_round_rect(24, y, 710, item->height, 12);
+        draw_icon(IC_LIST, 40, y + 10, 26);
+        SetFont(font_small, COL_2);
+        DrawTextRect(76, y + 8, 620, 22, "Plan", ALIGN_LEFT | VALIGN_TOP);
+        draw_wrapped(item->text, font_body, COL_FG, 76, y + 34, 630, 30,
+                     y + item->height - 8);
+        return;
+    }
+    if (item->kind == CK_APPROVAL) {
+        draw_round_rect(24, y, 710, item->height, 12);
+        draw_icon(IC_SHIELD, 40, y + 10, 26);
+        SetFont(font_small, COL_2);
+        DrawTextRect(76, y + 8, 620, 22, "Approval needed", ALIGN_LEFT | VALIGN_TOP);
+        draw_wrapped(item->text, font_small, COL_FG, 76, y + 34, 630, 26,
+                     y + item->height - 8);
+        int th = text_height(item->text, font_small, 630, 26);
+        int by = y + 34 + th + 8;
+        for (int i = 0; i < item->option_count; i++) {
+            int bx = item->option_count == 1 ? 40 : 40 + (i % 2) * 330;
+            int bw = item->option_count == 1 ? 650 : 320;
+            draw_round_rect(bx, by, bw, 40, 8);
+            char fit[80];
+            fit_text(item->options[i], bw - 20, fit, sizeof(fit));
+            draw_centered(bx, by, bw, 40, fit, font_small, COL_FG);
+            add_chat_zone(CZ_APPROVAL, bx, by, bw, 40, item->request_id,
+                          item->option_ids[i], NULL, NULL);
+            if (item->option_count > 1 && i % 2 == 0)
+                continue;
+            by += 48;
+        }
+        return;
+    }
+    if (item->kind == CK_QUESTION) {
+        draw_round_rect(24, y, 710, item->height, 12);
+        draw_icon(IC_HELP, 40, y + 10, 26);
+        SetFont(font_small, COL_2);
+        DrawTextRect(76, y + 8, 620, 22, "Question", ALIGN_LEFT | VALIGN_TOP);
+        draw_wrapped(item->text, font_small, COL_FG, 76, y + 34, 640, 26,
+                     y + item->height - 8);
+        int th = text_height(item->text, font_small, 640, 26);
+        if (item->detail && item->detail[0]) {
+            SetFont(font_small, COL_2);
+            char dfit[320];
+            fit_text(item->detail, 630, dfit, sizeof(dfit));
+            DrawTextRect(76, y + 34 + th + 2, 630, 22, dfit, ALIGN_LEFT | VALIGN_TOP);
+        }
+        int by = y + 34 + th + 8 + (item->detail && item->detail[0] ? 28 : 0);
+        for (int i = 0; i < item->option_count; i++) {
+            draw_round_rect(40, by, 650, 40, 8);
+            char fit[80];
+            fit_text(item->options[i], 630, fit, sizeof(fit));
+            draw_centered(40, by, 650, 40, fit, font_small, COL_FG);
+            add_chat_zone(CZ_QUESTION_OPTION, 40, by, 650, 40, item->request_id,
+                          item->option_ids[i], item->question_id, NULL);
+            by += 46;
+        }
+        if (item->allow_custom) {
+            draw_round_rect(40, by, 650, 40, 8);
+            draw_centered(40, by, 650, 40, "Type an answer", font_small, COL_2);
+            add_chat_zone(CZ_QUESTION_CUSTOM, 40, by, 650, 40, item->request_id,
+                          NULL, item->question_id, NULL);
+        }
         return;
     }
     if (item->kind == CK_REASONING) {
@@ -2952,6 +3972,8 @@ static void draw_thread(void)
 {
     int w = ScreenWidth();
     clear_canvas();
+    chat_zone_count = 0;
+    reason_count = 0;
     draw_thread_header();
 
     if (chat_state == 0) {
@@ -2969,7 +3991,6 @@ static void draw_thread(void)
                       font_small, COL_2);
     } else {
         int y = CHAT_VIEW_TOP + 10 - chat_scroll;
-        reason_count = 0;
         SetClip(0, CHAT_VIEW_TOP, w, CHAT_VIEW_H);
         for (int i = 0; i < chat_count; i++) {
             int h = chat_items[i].height;
@@ -3008,22 +4029,169 @@ static void draw_thread(void)
         FillArea(744, pos, 6, thumb, COL_FG);
     }
 
+    int show_stop = cur_valid && cur_thread.working && active_run_id[0];
     if (chat_status[0]) {
         SetFont(font_small, COL_2);
         char fit[300];
         fit_text(chat_status, 710, fit, sizeof(fit));
         DrawTextRect(24, 876, 710, 22, fit, ALIGN_LEFT | VALIGN_TOP);
+    } else if (show_stop) {
+        char elapsed[40];
+        elapsed_text(cur_thread.started, elapsed, sizeof(elapsed));
+        SetFont(font_small, COL_2);
+        DrawTextRect(24, 876, 500, 22, elapsed, ALIGN_LEFT | VALIGN_TOP);
     }
 
-    draw_round_rect(24, COMPOSER_Y, 710, COMPOSER_H, 12);
+    int composer_w = show_stop ? 570 : 710;
+    draw_round_rect(24, COMPOSER_Y, composer_w, COMPOSER_H, 12);
     draw_icon(IC_PEN, 38, COMPOSER_Y + 14, 28);
     const char *hint = chat_sending ? "Sending..."
                         : chat_state == 2 ? "Reply is not available"
                                           : "Write a reply...";
     SetFont(font_body, COL_2);
-    DrawTextRect(80, COMPOSER_Y + (COMPOSER_H - font_body->height) / 2, 620,
-                 font_body->height, hint, ALIGN_LEFT | VALIGN_TOP);
+    DrawTextRect(80, COMPOSER_Y + (COMPOSER_H - font_body->height) / 2,
+                 composer_w - 70, font_body->height, hint, ALIGN_LEFT | VALIGN_TOP);
 
+    if (show_stop) {
+        draw_round_rect(606, COMPOSER_Y, 128, COMPOSER_H, 12);
+        draw_icon(IC_STOP, 618, COMPOSER_Y + 15, 26);
+        SetFont(font_body, COL_FG);
+        DrawTextRect(650, COMPOSER_Y + (COMPOSER_H - font_body->height) / 2, 80,
+                     font_body->height, "Stop", ALIGN_LEFT | VALIGN_TOP);
+        add_chat_zone(CZ_STOP, 606, COMPOSER_Y, 128, COMPOSER_H, NULL, NULL, NULL,
+                      active_run_id);
+    }
+
+    FullUpdate();
+}
+
+static void action_row(int y, int action, const char *label, const char *detail,
+                       int icon, int hold)
+{
+    draw_round_rect(24, y, 710, 58, 10);
+    draw_icon(icon, 40, y + 15, 28);
+    SetFont(font_body, COL_FG);
+    char fit[180];
+    fit_text(label, 540, fit, sizeof(fit));
+    DrawTextRect(84, y + 9, 550, 32, fit, ALIGN_LEFT | VALIGN_TOP);
+    if (detail && detail[0]) {
+        SetFont(font_small, COL_2);
+        fit_text(detail, 540, fit, sizeof(fit));
+        DrawTextRect(84, y + 34, 550, 22, fit, ALIGN_LEFT | VALIGN_TOP);
+    }
+    if (hold)
+        DrawCircle(670, y + 29, 8, COL_2);
+    else
+        draw_icon(IC_CHEV_R, 696, y + 15, 28);
+    if (sheet_row_count < 16) {
+        sheet_row_action[sheet_row_count] = action;
+        sheet_row_y[sheet_row_count] = y;
+        sheet_row_h[sheet_row_count] = 58;
+        sheet_row_hold[sheet_row_count] = hold;
+        sheet_row_count++;
+    }
+}
+
+static void draw_actions(void)
+{
+    clear_canvas();
+    draw_icon(IC_ARROW_LEFT, 24, 22, 40);
+    SetFont(font_status, COL_FG);
+    DrawTextRect(82, 6, 500, 42, "Thread actions", ALIGN_LEFT | VALIGN_TOP);
+
+    thread_row *r = NULL;
+    sheet_thread = -1;
+    for (int i = 0; i < thread_count; i++)
+        if (strcmp(threads[i].id, sheet_id) == 0) {
+            sheet_thread = i;
+            break;
+        }
+    if (sheet_thread >= 0)
+        r = &threads[sheet_thread];
+    SetFont(font_small, COL_2);
+    char sub[260];
+    if (r)
+        snprintf(sub, sizeof(sub), "%s  ·  %s", r->title, r->project);
+    else
+        sub[0] = 0;
+    char fit[260];
+    fit_text(sub, 620, fit, sizeof(fit));
+    DrawTextRect(84, 50, 630, 22, fit, ALIGN_LEFT | VALIGN_TOP);
+    DrawLine(24, 94, 734, 94, COL_LINE);
+
+    sheet_row_count = 0;
+    int y = 110;
+    if (sheet_error[0]) {
+        draw_wrapped(sheet_error, font_small, COL_FG, 24, 100, 700, 22, 150);
+        y = 154;
+    }
+
+    if (!r) {
+        draw_centered(0, 300, ScreenWidth(), 40, "This thread is no longer here.",
+                      font_body, COL_2);
+        FullUpdate();
+        return;
+    }
+
+    if (sheet_page == 0) {
+        if (r->pinned)
+            action_row(y, ACT_UNPIN, "Unpin thread", NULL, IC_PIN, 1);
+        else
+            action_row(y, ACT_PIN, "Pin thread", NULL, IC_PIN, 1);
+        y += 66;
+        if (r->settled)
+            action_row(y, ACT_UNSETTLE, "Un-settle thread", NULL, IC_CHECK, 1);
+        else
+            action_row(y, ACT_SETTLE, "Settle thread", NULL, IC_CHECK, 1);
+        y += 66;
+        if (r->snoozed)
+            action_row(y, ACT_UNSNOOZE, "Wake thread", NULL, IC_CLOCK, 1);
+        else
+            action_row(y, ACT_SNOOZE_MENU, "Snooze", "1 hour, tonight, tomorrow, next week",
+                       IC_CLOCK, 0);
+        y += 66;
+        action_row(y, ACT_RENAME, "Rename thread", NULL, IC_PEN, 0);
+        y += 66;
+        if (!r->working && r->completed_run) {
+            action_row(y, ACT_MARK_UNREAD, "Mark unread", NULL, IC_MAIL, 1);
+            y += 66;
+        }
+        if (r->archived)
+            action_row(y, ACT_UNARCHIVE, "Unarchive thread", NULL, IC_ARCHIVE, 1);
+        else
+            action_row(y, ACT_ARCHIVE, "Archive thread", NULL, IC_ARCHIVE, 1);
+        y += 66;
+        action_row(y, ACT_DELETE_MENU, "Delete thread", "Removes the thread and its history",
+                   IC_TRASH, 0);
+        SetFont(font_small, COL_2);
+        DrawTextRect(24, 960, 710, 22, "Hold the circle for 1.5 seconds to run an action.",
+                     ALIGN_LEFT | VALIGN_TOP);
+    } else if (sheet_page == 1) {
+        action_row(y, ACT_SNOOZE_1H, "1 hour", NULL, IC_CLOCK, 1);
+        y += 66;
+        action_row(y, ACT_SNOOZE_TONIGHT, "Tonight", "20:00", IC_CLOCK, 1);
+        y += 66;
+        action_row(y, ACT_SNOOZE_TOMORROW, "Tomorrow", "09:00", IC_CLOCK, 1);
+        y += 66;
+        action_row(y, ACT_SNOOZE_WEEK, "Next week", "Monday at 09:00", IC_CLOCK, 1);
+        y += 66;
+        action_row(y, ACT_SNOOZE_BACK, "Back", NULL, IC_ARROW_LEFT, 0);
+        SetFont(font_small, COL_2);
+        DrawTextRect(24, 960, 710, 22, "Hold the circle for 1.5 seconds to snooze.",
+                     ALIGN_LEFT | VALIGN_TOP);
+    } else {
+        draw_icon(IC_TRASH, 40, 130, 40);
+        SetFont(font_status, COL_FG);
+        DrawTextRect(92, 120, 600, 44, "Delete this thread?", ALIGN_LEFT | VALIGN_TOP);
+        SetFont(font_body, COL_2);
+        DrawTextRect(24, 180, 700, 60,
+                     "This removes the thread and its history from the server. This cannot be undone.",
+                     ALIGN_LEFT | VALIGN_TOP);
+        y = 280;
+        action_row(y, ACT_DELETE_CONFIRM, "Delete thread", r->title, IC_TRASH, 1);
+        y += 66;
+        action_row(y, ACT_CANCEL, "Cancel", NULL, IC_ARROW_LEFT, 0);
+    }
     FullUpdate();
 }
 
@@ -3049,7 +4217,7 @@ static int measure_content(void)
     if (sec_open[0]) {
         int n = 0;
         for (int i = 0; i < thread_count; i++)
-            if (thread_matches(i) && threads[i].working)
+            if (thread_matches(i) && !threads[i].archived && threads[i].working)
                 n++;
         y += n * 164;
     }
@@ -3057,7 +4225,7 @@ static int measure_content(void)
     if (sec_open[1]) {
         int n = 0;
         for (int i = 0; i < thread_count; i++)
-            if (thread_matches(i) && !threads[i].working && !threads[i].settled && !threads[i].snoozed)
+            if (thread_matches(i) && !threads[i].archived && !threads[i].working && !threads[i].settled && !threads[i].snoozed)
                 n++;
         y += n * 164;
     }
@@ -3065,7 +4233,7 @@ static int measure_content(void)
     if (sec_open[2]) {
         int n = 0;
         for (int i = 0; i < thread_count; i++)
-            if (thread_matches(i) && !threads[i].working && !threads[i].settled && threads[i].snoozed)
+            if (thread_matches(i) && !threads[i].archived && !threads[i].working && !threads[i].settled && threads[i].snoozed)
                 n++;
         y += n * 60;
     }
@@ -3073,7 +4241,15 @@ static int measure_content(void)
     if (sec_open[3]) {
         int n = 0;
         for (int i = 0; i < thread_count; i++)
-            if (thread_matches(i) && threads[i].settled)
+            if (thread_matches(i) && !threads[i].archived && threads[i].settled)
+                n++;
+        y += n * 60;
+    }
+    y += 54;
+    if (sec_open[4]) {
+        int n = 0;
+        for (int i = 0; i < thread_count; i++)
+            if (thread_matches(i) && threads[i].archived)
                 n++;
         y += n * 60;
     }
@@ -3083,11 +4259,13 @@ static int measure_content(void)
 static void draw_threads(void)
 {
     clear_canvas();
-    int working = 0, done = 0, snoozed = 0, settled = 0;
+    int working = 0, done = 0, snoozed = 0, settled = 0, archived = 0;
     for (int i = 0; i < thread_count; i++) {
         if (!thread_matches(i))
             continue;
-        if (threads[i].working)
+        if (threads[i].archived)
+            archived++;
+        else if (threads[i].working)
             working++;
         else if (threads[i].settled)
             settled++;
@@ -3103,7 +4281,7 @@ static void draw_threads(void)
     y = draw_section("Working", working, y, sec_open[0], IC_CIRCLE_DASHED);
     if (sec_open[0]) {
         for (int i = 0; i < thread_count; i++) {
-            if (thread_matches(i) && threads[i].working) {
+            if (thread_matches(i) && !threads[i].archived && threads[i].working) {
                 card_y[card_count] = y;
                 card_thread[card_count] = i;
                 card_h[card_count] = 150;
@@ -3117,8 +4295,8 @@ static void draw_threads(void)
     y = draw_section("Done", done, y, sec_open[1], -1);
     if (sec_open[1]) {
         for (int i = 0; i < thread_count; i++) {
-            if (thread_matches(i) && !threads[i].working && !threads[i].settled &&
-                !threads[i].snoozed) {
+            if (thread_matches(i) && !threads[i].archived && !threads[i].working &&
+                !threads[i].settled && !threads[i].snoozed) {
                 card_y[card_count] = y;
                 card_thread[card_count] = i;
                 card_h[card_count] = 150;
@@ -3132,8 +4310,8 @@ static void draw_threads(void)
     y = draw_section("Snoozed", snoozed, y, sec_open[2], -1);
     if (sec_open[2]) {
         for (int i = 0; i < thread_count; i++) {
-            if (thread_matches(i) && !threads[i].working && !threads[i].settled &&
-                threads[i].snoozed) {
+            if (thread_matches(i) && !threads[i].archived && !threads[i].working &&
+                !threads[i].settled && threads[i].snoozed) {
                 if (card_count < MAX_THREADS) {
                     card_y[card_count] = y;
                     card_thread[card_count] = i;
@@ -3149,7 +4327,7 @@ static void draw_threads(void)
     y = draw_section("Settled", settled, y, sec_open[3], -1);
     if (sec_open[3]) {
         for (int i = 0; i < thread_count; i++) {
-            if (thread_matches(i) && threads[i].settled) {
+            if (thread_matches(i) && !threads[i].archived && threads[i].settled) {
                 if (card_count < MAX_THREADS) {
                     card_y[card_count] = y;
                     card_thread[card_count] = i;
@@ -3157,6 +4335,22 @@ static void draw_threads(void)
                     card_count++;
                 }
                 draw_compact(i, y, 1);
+                y += 60;
+            }
+        }
+    }
+    sec_y[4] = y;
+    y = draw_section("Archived", archived, y, sec_open[4], -1);
+    if (sec_open[4]) {
+        for (int i = 0; i < thread_count; i++) {
+            if (thread_matches(i) && threads[i].archived) {
+                if (card_count < MAX_THREADS) {
+                    card_y[card_count] = y;
+                    card_thread[card_count] = i;
+                    card_h[card_count] = 50;
+                    card_count++;
+                }
+                draw_compact(i, y, 0);
                 y += 60;
             }
         }
@@ -3185,6 +4379,15 @@ static void draw_threads(void)
             max_scroll = 1;
         int pos = top + scroll_y * (track - thumb) / max_scroll;
         FillArea(744, pos, 6, thumb, COL_FG);
+    }
+    if (list_toast[0]) {
+        FillArea(24, 938, 710, 56, COL_BG);
+        draw_round_rect(24, 938, 710, 56, 10);
+        SetFont(font_small, list_toast_error ? COL_FG : COL_2);
+        char tfit[240];
+        fit_text(list_toast, 660, tfit, sizeof(tfit));
+        DrawTextRect(44, 938 + (56 - font_small->height) / 2, 660, font_small->height,
+                     tfit, ALIGN_LEFT | VALIGN_TOP);
     }
     FullUpdate();
 }
@@ -3348,6 +4551,8 @@ static const char *status_text(void)
         return "Projects";
     case ST_THREAD:
         return "Thread";
+    case ST_ACTIONS:
+        return "Thread actions";
     case ST_ERROR:
         return "Problem";
     }
@@ -3432,6 +4637,10 @@ static void load_icon(void)
 
 static void draw_all(void)
 {
+    if (app.status == ST_ACTIONS) {
+        draw_actions();
+        return;
+    }
     if (app.status == ST_THREAD) {
         draw_thread();
         return;
@@ -3651,6 +4860,42 @@ static void handle_touch(int x, int y)
         }
         return;
     }
+    if (app.status == ST_ACTIONS) {
+        if (inside(x, y, 16, 16, 70, 64)) {
+            if (sheet_page == 0)
+                close_actions();
+            else {
+                sheet_page = 0;
+                sheet_error[0] = 0;
+                redraw();
+            }
+            return;
+        }
+        for (int i = 0; i < sheet_row_count; i++) {
+            if (!inside(x, y, 24, sheet_row_y[i], 710, sheet_row_h[i]))
+                continue;
+            int a = sheet_row_action[i];
+            if (a == ACT_SNOOZE_MENU) {
+                sheet_page = 1;
+                sheet_error[0] = 0;
+                redraw();
+            } else if (a == ACT_RENAME) {
+                open_rename_keyboard();
+            } else if (a == ACT_DELETE_MENU) {
+                sheet_page = 2;
+                sheet_error[0] = 0;
+                redraw();
+            } else if (a == ACT_SNOOZE_BACK) {
+                sheet_page = 0;
+                sheet_error[0] = 0;
+                redraw();
+            } else if (a == ACT_CANCEL) {
+                close_actions();
+            }
+            return;
+        }
+        return;
+    }
     if (app.status == ST_THREAD) {
         if (inside(x, y, 16, 16, 70, 64)) {
             close_thread();
@@ -3679,6 +4924,22 @@ static void handle_touch(int x, int y)
                 rel = span;
             chat_scroll = rel * chat_max_scroll() / span;
             redraw();
+            return;
+        }
+        for (int i = 0; i < chat_zone_count; i++) {
+            chat_zone *z = &chat_zones[i];
+            if (!inside(x, y, z->x, z->y, z->w, z->h))
+                continue;
+            if (z->kind == CZ_APPROVAL)
+                thread_respond_approval(z->request_id, z->value);
+            else if (z->kind == CZ_QUESTION_OPTION)
+                thread_respond_answer(z->request_id, z->question_id, z->value);
+            else if (z->kind == CZ_QUESTION_CUSTOM)
+                open_answer_keyboard(z->request_id, z->question_id);
+            else if (z->kind == CZ_RETRY)
+                thread_retry(z->run_id);
+            else if (z->kind == CZ_STOP)
+                thread_stop();
             return;
         }
         for (int i = 0; i < reason_count; i++) {
@@ -3767,7 +5028,7 @@ static void handle_touch(int x, int y)
             redraw();
             return;
         }
-        for (int i = 0; i < 4; i++) {
+        for (int i = 0; i < 5; i++) {
             if (inside(x, y, 24, sec_y[i], 710, 54)) {
                 sec_open[i] = !sec_open[i];
                 int max_scroll = measure_content() - 900;
@@ -3885,13 +5146,43 @@ static int main_handler(int type, int par1, int par2)
 
     case EVT_POINTERDOWN:
         if ((app.status == ST_CONNECTED && app.threads_loaded) ||
-            app.status == ST_THREAD)
+            app.status == ST_THREAD) {
             drag_y = par2;
+            touch_last_y = par2;
+            touch_moved = 0;
+        }
+        touch_hold_start(par1, par2);
+        return 1;
+
+    case EVT_POINTERMOVE:
+    case EVT_POINTERDRAG:
+        touch_last_y = par2;
+        touch_moved = 1;
+        if (hold_active) {
+            int dx = par1 - hold_origin_x;
+            int dy = par2 - hold_origin_y;
+            if (dx * dx + dy * dy > 400)
+                cancel_hold();
+        }
         return 1;
 
     case EVT_POINTERUP:
+        if (hold_fired) {
+            hold_fired = 0;
+            drag_y = -1;
+            return 1;
+        }
+        if (hold_active) {
+            int swallow = hold_action != ACT_SHEET;
+            cancel_hold();
+            drag_y = -1;
+            if (swallow)
+                return 1;
+        }
+        int up_y = touch_moved ? touch_last_y : par2;
+        touch_moved = 0;
         if (app.status == ST_THREAD && drag_y >= 0) {
-            int dy = drag_y - par2;
+            int dy = drag_y - up_y;
             drag_y = -1;
             if (dy > 24 || dy < -24) {
                 chat_scroll_by(dy);
@@ -3900,7 +5191,7 @@ static int main_handler(int type, int par1, int par2)
             }
         }
         if (app.status == ST_CONNECTED && app.threads_loaded && drag_y >= 0) {
-            int dy = drag_y - par2;
+            int dy = drag_y - up_y;
             drag_y = -1;
             if (dy > 24 || dy < -24) {
                 int max_scroll = content_height - 900;

@@ -72,24 +72,23 @@ There is no unit-test suite. Validate with the loop below.
 The screen is 758 x 1024. Always check the top bar, the cards, the bottom of
 the list and the scrollbar.
 
-## Source map (main.c, about 3930 lines)
+## Source map (main.c, about 5260 lines)
 
 | Lines | Content |
 |---|---|
-| 1-240 | Includes, constants, structs, palette macros, globals |
-| 240-390 | String, JSON and HTTP helpers with the gate header |
-| 393-782 | Phone setup page and T3 Connect device login |
-| 783-903 | Palette detection, config load and save |
-| 904-995 | Pairing link parser, including `&gate=` |
-| 996-1170 | Token exchange, session check, network, relay list |
-| 1171-1387 | Shell fetch and thread/project parsing |
-| 1388-2050 | Transcript fetch, parse, text wrap, queued row |
-| 2051-2480 | WebSocket ticket, manual TLS upgrade, send |
-| 2481-2560 | Open and close a thread, composer |
-| 2561-3280 | Icon sets, cards, chat drawing, list drawing |
-| 3281-3530 | Settings, status screen, dispatch |
-| 3531-3805 | Keyboard, pairing/search callbacks, touch handling |
-| 3806-3928 | InkView event handler and `main` |
+| 1-310 | Includes, structs, palette macros, globals |
+| 311-686 | String, JSON and HTTP helpers with the gate header |
+| 688-860 | Phone setup page and T3 Connect device login |
+| 861-981 | Palette detection, config load and save |
+| 982-1073 | Pairing link parser, including `&gate=` |
+| 1074-1248 | Token exchange, session check, network, relay list |
+| 1249-1472 | Shell fetch and thread/project parsing |
+| 1475-2650 | Transcript parse, chat model, text wrap, queued row |
+| 2651-3052 | WebSocket ticket, manual TLS upgrade, archived load |
+| 3055-4526 | Thread actions, press and hold, composer, icons |
+| 4529-4779 | Drawing: cards, chat items, action sheet |
+| 4782-5106 | Keyboard, pairing/search callbacks, touch handling |
+| 5109-5260 | InkView event handler and `main` |
 
 Read only the range you need. Do not open the whole file for a small change.
 
@@ -183,6 +182,56 @@ returns to `ST_CONNECTED`.
 Never invent a message. If the server accepted a message but the transcript
 does not show it yet, show the acknowledged text with the "Queued" label.
 
+### Thread actions and press and hold
+
+The action sheet stores the thread **id** in `sheet_id`, never a list index.
+The list can reorder after a command, so every draw and every action resolves
+the id again. Do not store an index across a refresh.
+
+`thread_do_action()` builds the real command payload and calls
+`ws_run_payload()`. The actions are:
+
+```text
+thread.pin / thread.unpin
+thread.settle / thread.unsettle (reason: user)
+thread.snooze (snoozedUntil) / thread.unsnooze (reason: user)
+thread.metadata.update (title)
+thread.mark-unread
+thread.archive / thread.unarchive
+thread.delete
+```
+
+Hold zones start in `touch_hold_start()` on `EVT_POINTERDOWN`. The timer
+`hold_tick()` draws a ring that fills from the bottom and runs the action at
+1.5 seconds. A move over 20 pixels or an early release cancels. The ring is
+small, so only that area uses `PartialUpdate()`. `hold_fired` stops the release
+from also acting as a tap.
+
+Mark unread only appears when `latestRunCompletedAt` is set. The server refuses
+it for a thread with no completed run.
+
+### Chat item actions
+
+`draw_chat_item()` records tappable rectangles in `chat_zones`. Touch handling
+reads them before the reasoning rows and the composer.
+
+- Approval option: `runtime-request.respond` with `decision`.
+- Question option: `runtime-request.respond` with `answers {questionId: value}`.
+- Free answer: `OpenKeyboard()` and the same command with the typed text.
+- Retry: `prepared-run.retry` with the item's `runId`.
+- Stop: `run.interrupt` with `holdQueue: true` and the last item's `runId`.
+
+Rebuild the transcript after every action and show the result in
+`chat_status`. Never report success without the server answer.
+
+### Archived threads
+
+The normal shell omits archived threads. The app remembers the threads it
+archives in `local_archived[]` and shows them in the Archived section. The
+`orchestration.getArchivedShellSnapshot` RPC is attempted too, but this paired
+token did not receive an answer. Do not treat that RPC as required for the
+section to work.
+
 ### Add a Lucide icon
 
 1. Download the SVG from `https://lucide.dev/icons/<name>` into `icons/`.
@@ -250,6 +299,11 @@ circle, and cancel when the finger moves. Read
 - Keep the whole screen on one palette. Icons must come from the matching
   colour set.
 - Keep the manual WebSocket upgrade. The device libcurl has no `ws`/`wss`.
+- Store a thread id in the action sheet, never a list index.
+- Use the last pointer-move position for a swipe. `EVT_POINTERUP` alone can
+  report the start position.
+- Keep the 1.5 second hold and its partial update.
+- Refresh the list after every thread command. Report the server error.
 - Do not commit `build/` or `apps/`.
 - Do not print secrets or tokens in logs or docs.
 
@@ -274,10 +328,18 @@ circle, and cancel when the finger moves. Read
 
 ## Known limits
 
-- Settle, Un-Settle and Snooze are still not sent to the server.
-- Swipe scrolling is implemented but not checked on a physical device.
+- Swipe scrolling is checked on the emulator, not on a physical device.
 - A follow-up sent during a run is queued. The app marks it "Queued" and the
   message joins the transcript after the current turn.
+- This account has no pending approval or `proposed_plan` item. The renderer
+  and commands exist, but they were not exercised against real data.
+- No pending question existed during the test. Answered questions render; the
+  option and free-answer zones are implemented but untested live.
+- Stop is drawn for a working thread. It was not pressed because it would stop
+  the agent run that was doing the test.
+- `orchestration.getArchivedShellSnapshot` returned no frame for this paired
+  token. Unarchive works for threads archived in the same app session through
+  `local_archived[]`.
 - T3 Connect can list machines but cannot open them. The relay needs a Clerk
   session token with the `t3-relay` audience. Device OAuth tokens are rejected.
   The public HTTPS route avoids the relay.
