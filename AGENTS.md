@@ -72,23 +72,19 @@ There is no unit-test suite. Validate with the loop below.
 The screen is 758 x 1024. Always check the top bar, the cards, the bottom of
 the list and the scrollbar.
 
-## Source map (main.c, about 5260 lines)
+## Source map (main.c, about 6060 lines)
 
 | Lines | Content |
 |---|---|
 | 1-310 | Includes, structs, palette macros, globals |
-| 311-686 | String, JSON and HTTP helpers with the gate header |
-| 688-860 | Phone setup page and T3 Connect device login |
-| 861-981 | Palette detection, config load and save |
-| 982-1073 | Pairing link parser, including `&gate=` |
-| 1074-1248 | Token exchange, session check, network, relay list |
-| 1249-1472 | Shell fetch and thread/project parsing |
-| 1475-2650 | Transcript parse, chat model, text wrap, queued row |
-| 2651-3052 | WebSocket ticket, manual TLS upgrade, archived load |
-| 3055-4526 | Thread actions, press and hold, composer, icons |
-| 4529-4779 | Drawing: cards, chat items, action sheet |
-| 4782-5106 | Keyboard, pairing/search callbacks, touch handling |
-| 5109-5260 | InkView event handler and `main` |
+| 311-860 | String, JSON, HTTP helpers and setup page |
+| 861-1294 | Config, pairing, auth, T3 Connect |
+| 1297-1518 | Shell fetch and thread/project parsing |
+| 1521-3559 | Transcript parse, work groups, attachments, assets |
+| 3562-5167 | Actions, hold, composer, icons, settings, auto refresh |
+| 5170-5519 | Drawing: work groups, cards, chat items, action sheet, image |
+| 5522-5911 | Keyboard, pairing/search callbacks, touch handling |
+| 5914-6064 | InkView event handler and `main` |
 
 Read only the range you need. Do not open the whole file for a small change.
 
@@ -234,6 +230,35 @@ archives in `local_archived[]` and shows them in the Archived section. The
 token did not receive an answer. Do not treat that RPC as required for the
 section to work.
 
+### Work groups and the visible window
+
+Consecutive reasoning, command and file items become one collapsible work
+group. `build_work_groups()` sets `group_head`, `group_count`, the summary
+("Worked for 5m 38s", "Used N tools", "Working for …") and marks the children
+`skip`. The drawing pass skips children and expands them below the head.
+
+The transcript opens on the last five non-work messages. `chat_visible_start`
+is the first visible item. The first row is **Load older messages**; a tap
+moves the start back by ten items and recalculates. Keep the window when the
+user is scrolled up, and pin it to the newest five when the user is at the
+bottom.
+
+### Auto refresh
+
+`app.refresh_ms` comes from Settings and from `refresh_ms` in `config.json`.
+The default is 5000 ms. The range is 100 to 600000 ms. `thread_refresh_tick()`
+re-arms itself with the current value and fetches the transcript only while
+the thread is working. A silent fetch keeps the old screen until the new one
+is parsed. It pins to the bottom only when the user was already there.
+
+### Inline images and zoom
+
+`assets.createUrl` with an `attachment` resource returns a signed relative
+URL. `load_thumbnails()` downloads up to six images at 240 x 160 for the
+message bubble. `open_attachment()` downloads the full image at up to 1400
+pixels. A double tap on the viewer toggles between fit and natural size.
+`LoadJPEG` needs brightness 64 and contrast 128. Zero made the image black.
+
 ### Add a Lucide icon
 
 1. Download the SVG from `https://lucide.dev/icons/<name>` into `icons/`.
@@ -305,6 +330,8 @@ circle, and cancel when the finger moves. Read
 - Use the last pointer-move position for a swipe. `EVT_POINTERUP` alone can
   report the start position.
 - Keep the 1.5 second hold and its partial update.
+- Keep auto refresh as a poll. Do not describe it as a live stream.
+- Keep the last-five window and the Load older row.
 - Refresh the list after every thread command. Report the server error.
 - Do not commit `build/` or `apps/`.
 - Do not print secrets or tokens in logs or docs.
@@ -333,6 +360,8 @@ circle, and cancel when the finger moves. Read
 - Swipe scrolling is checked on the emulator, not on a physical device.
 - A follow-up sent during a run is queued. The app marks it "Queued" and the
   message joins the transcript after the current turn.
+- Auto refresh downloads the full transcript on each tick. It is not a live
+  stream. A 5 second setting leaves little idle time on a slow network.
 - This account has no pending approval or `proposed_plan` item. The renderer
   and commands exist, but they were not exercised against real data.
 - No pending question existed during the test. Answered questions render; the

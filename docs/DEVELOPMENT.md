@@ -25,6 +25,8 @@ does not run an agent.
 12. Added the WebSocket send path and app-wide dark mode.
 13. Added the action sheet, press-and-hold, thread commands and swipe fix.
 14. Added plans, questions, attachments, retry, run status and Stop.
+15. Added mobile-style work groups, the last-five window, inline images,
+    image zoom, auto refresh and the refresh setting.
 
 ## Decisions
 
@@ -124,6 +126,31 @@ real command:
 - retry: `prepared-run.retry`
 - stop: `run.interrupt` with `holdQueue: true`
 
+### Work groups and the five-message window
+
+The mobile app groups reasoning and tools under "Worked for …" and "Used
+N tools". The reader does the same. `build_work_groups()` marks the first item
+as the head and the rest as skipped. The head height includes the children
+only when expanded. The transcript opens on the last five non-work messages.
+**Load older messages** moves the window back by ten items.
+
+### Auto refresh is a poll
+
+There is no live transcript stream in the app. While a thread is working,
+`thread_refresh_tick()` downloads the full transcript every `refresh_ms` and
+parses it again. A silent refresh keeps the old screen until the new data is
+ready. It pins to the bottom only when the user was at the bottom.
+
+The setting is in **Settings → Auto refresh**. It defaults to 5000 ms and
+accepts 100 to 600000 ms. It is saved in `config.json` as `refresh_ms`.
+
+### Inline images
+
+`assets.createUrl` mints a signed URL for an attachment. The app downloads up
+to six image thumbnails at 240 x 160 and shows them in the message. The full
+viewer downloads at up to 1400 pixels. `LoadJPEG` needs brightness 64 and
+contrast 128. A zero brightness produced a black image.
+
 ### One palette for dark mode
 
 The reader exposes `screen_mode_inverted` and `night_mode` in the InkView
@@ -205,6 +232,12 @@ The firmware restores `global.cfg` from `global.cfg.back` at boot. Set
 `screen_mode_inverted=1` in **both** files, then reboot. The system inverts its
 own screens. The app must invert its own palette to match. Without the reboot,
 the InkView in-memory config stays at the old value.
+
+### Do not draw a second working row at the end
+
+The old thread view drew a trailing "Working for …" row after the transcript.
+The work group already has a "Working for …" header. Remove the trailing row
+or the user sees two active work rows.
 
 ### A stale list index can target the wrong thread
 
@@ -315,11 +348,12 @@ with the project title `No project` is a no-project thread.
 
 ## Next steps
 
-1. Test a live approval and a pending question.
-2. Make the archived-thread RPC work, or persist the local archive list.
-3. Add a Stop confirmation for a run that the user did not start.
-4. Check swipe, hold and the scrollbar on a physical device.
-5. Check the manual WebSocket upgrade on a LAN address without TLS.
+1. Add subagent rows and open the child thread.
+2. Show a running command or a waiting shell in the work group.
+3. Add a best-effort completion notification while the app is in the
+   background.
+4. Test a live approval and a pending question.
+5. Check swipe, hold and the scrollbar on a physical device.
 
 ## Limits of the emulator
 

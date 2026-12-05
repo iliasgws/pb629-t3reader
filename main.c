@@ -74,6 +74,8 @@ typedef enum {
     ST_PROJECTS,
     ST_THREAD,
     ST_ACTIONS,
+    ST_ATTACHMENT,
+    ST_REFRESH,
     ST_ERROR
 } status_t;
 
@@ -91,6 +93,7 @@ typedef struct {
     char environment_id[64];
     int expires_in;
     int threads_loaded;
+    int refresh_ms;
     status_t status;
     char message[768];
 } app_t;
@@ -206,10 +209,21 @@ typedef struct {
     int multi_select;
     int allow_custom;
     char run_id[160];
+    char start_iso[32];
+    char end_iso[32];
+    char group_summary[96];
+    char attach_id[120];
+    char attach_name[128];
+    char attach_mime[64];
+    ibitmap *thumb;
     int can_retry;
     int failed;
     int expanded;
     int queued;
+    int group_head;
+    int group_count;
+    int group_expanded;
+    int skip;
     int height;
 } chat_item;
 
@@ -227,7 +241,8 @@ typedef enum {
     CZ_QUESTION_OPTION,
     CZ_QUESTION_CUSTOM,
     CZ_RETRY,
-    CZ_STOP
+    CZ_STOP,
+    CZ_ATTACHMENT
 } chat_zone_kind;
 
 typedef struct {
@@ -237,16 +252,40 @@ typedef struct {
     char value[128];
     char question_id[80];
     char run_id[160];
+    char attach_id[120];
+    char attach_name[128];
+    char attach_mime[64];
 } chat_zone;
 
 static chat_zone chat_zones[48];
 static int chat_zone_count;
+static int group_y[MAX_CHAT_ITEMS];
+static int group_h[MAX_CHAT_ITEMS];
+static int group_idx[MAX_CHAT_ITEMS];
+static int group_zone_count;
+static ibitmap *attachment_bmp;
+static char attachment_title[200];
+static char attachment_error[220];
+static int attachment_state;
+static int attachment_zoom;
+static long attachment_last_tap;
 static int chat_state; /* 0 loading, 1 ready, 2 error, 3 empty */
 static char chat_error[240];
 static char chat_status[240];
 static char active_run_id[200];
+static char parse_start_iso[32];
+static char parse_end_iso[32];
 static char pending_question_id[80];
 static char pending_request_id[80];
+static int chat_visible_start;
+static int chat_reset_view;
+static int chat_silent_refresh;
+static int load_more_y;
+static int load_more_visible;
+static int refresh_row_y[8];
+static int refresh_row_ms[8];
+static int refresh_row_count;
+static char refresh_buf[16];
 static int chat_sending;
 static int list_scroll_saved;
 static thread_row cur_thread;
@@ -309,6 +348,8 @@ static void config_save(void);
 static void set_error(const char *text, int code);
 static void draw_button(int x, int y, int w, int h, const char *label);
 static void fetch_archived(void);
+static void load_thumbnails(void);
+static void thread_refresh_tick(void);
 static int inside(int x, int y, int rx, int ry, int rw, int rh);
 static void toast_tick(void);
 
@@ -883,6 +924,7 @@ static void clear_canvas(void)
 static void config_defaults(void)
 {
     memset(&app, 0, sizeof(app));
+    app.refresh_ms = 5000;
     app.status = ST_UNPAIRED;
     copy_text(app.message, sizeof(app.message),
               "No server yet. Start T3 Code on your computer, run `t3 pair`, then copy the link here.");
@@ -914,6 +956,9 @@ static void config_load(void)
     json_string(js, tokens, count, "environment_id", app.environment_id,
                 sizeof(app.environment_id));
     app.expires_in = json_int(js, tokens, count, "expires_in", 0);
+    app.refresh_ms = json_int(js, tokens, count, "refresh_ms", 5000);
+    if (app.refresh_ms < 100 || app.refresh_ms > 600000)
+        app.refresh_ms = 5000;
     if (app.base[0] && app.token[0]) {
         app.status = ST_READY;
         copy_text(app.message, sizeof(app.message),
@@ -971,10 +1016,11 @@ static void config_save(void)
             "  \"label\": \"%s\",\n"
             "  \"version\": \"%s\",\n"
             "  \"environment_id\": \"%s\",\n"
-            "  \"expires_in\": %d\n"
+            "  \"expires_in\": %d,\n"
+            "  \"refresh_ms\": %d\n"
             "}\n",
             base, cred, token, clerk, gname, gvalue, label, version, env,
-            app.expires_in);
+            app.expires_in, app.refresh_ms);
     fclose(f);
     rename(tmp, CONFIG);
 }
@@ -1741,12 +1787,13 @@ static void chat_scroll_by(int dy)
 static void chat_measure_item(chat_item *item)
 {
     int extra = item->detail && item->detail[0] ? 28 : 0;
+    int thumb_h = item->thumb ? item->thumb->height + 10 : 0;
     if (item->kind == CK_USER) {
         int h = text_height(item->text, font_body, 566, 30);
-        item->height = 10 + 22 + 4 + h + extra + 12;
+        item->height = 10 + 22 + 4 + h + extra + thumb_h + 12;
     } else if (item->kind == CK_ASSISTANT) {
         int h = text_height(item->text, font_body, 660, 30);
-        item->height = 24 + h + extra + 8;
+        item->height = 24 + h + extra + thumb_h + 8;
     } else if (item->kind == CK_PLAN) {
         int h = text_height(item->text, font_body, 650, 30);
         item->height = 34 + h + 10;
@@ -1777,14 +1824,113 @@ static void chat_measure_item(chat_item *item)
     }
 }
 
+static int is_work_item(const chat_item *item)
+{
+    return item->kind == CK_REASONING || item->kind == CK_TOOL || item->kind == CK_FILE;
+}
+
+static time_t iso_time(const char *iso)
+{
+    int Y, M, D, h, m, s;
+    if (!iso || sscanf(iso, "%d-%d-%dT%d:%d:%d", &Y, &M, &D, &h, &m, &s) < 5)
+        return 0;
+    struct tm tm;
+    memset(&tm, 0, sizeof(tm));
+    tm.tm_year = Y - 1900;
+    tm.tm_mon = M - 1;
+    tm.tm_mday = D;
+    tm.tm_hour = h;
+    tm.tm_min = m;
+    tm.tm_sec = s;
+    return timegm(&tm);
+}
+
+static void format_duration(long sec, char *out, size_t size)
+{
+    if (sec < 60)
+        snprintf(out, size, "%lds", sec);
+    else if (sec < 3600)
+        snprintf(out, size, "%ldm %lds", sec / 60, sec % 60);
+    else
+        snprintf(out, size, "%ldh %ldm", sec / 3600, (sec % 3600) / 60);
+}
+
+static void build_work_groups(void)
+{
+    for (int i = 0; i < chat_count; i++) {
+        chat_items[i].skip = 0;
+        chat_items[i].group_head = 0;
+        chat_items[i].group_count = 0;
+    }
+    for (int i = 0; i < chat_count;) {
+        if (!is_work_item(&chat_items[i])) {
+            i++;
+            continue;
+        }
+        int start = i;
+        int count = 0;
+        int tools = 0, files = 0;
+        while (i + count < chat_count && is_work_item(&chat_items[i + count])) {
+            if (chat_items[i + count].kind == CK_TOOL)
+                tools++;
+            else if (chat_items[i + count].kind == CK_FILE)
+                files++;
+            count++;
+        }
+        if (count == 0)
+            break;
+        chat_item *head = &chat_items[start];
+        chat_item *last = &chat_items[start + count - 1];
+        head->group_head = 1;
+        head->group_count = count;
+        time_t a = iso_time(head->start_iso);
+        time_t b = iso_time(last->end_iso);
+        int working = (start + count == chat_count) && cur_valid && cur_thread.working;
+        if (working)
+            b = time(NULL);
+        char dur[32] = "";
+        if (a > 0 && b > a && b - a >= 1)
+            format_duration((long)(b - a), dur, sizeof(dur));
+        if (dur[0])
+            snprintf(head->group_summary, sizeof(head->group_summary), "%s for %s",
+                     working ? "Working" : "Worked", dur);
+        else if (tools + files > 0)
+            snprintf(head->group_summary, sizeof(head->group_summary), "Used %d tool%s",
+                     tools + files, tools + files == 1 ? "" : "s");
+        else
+            copy_text(head->group_summary, sizeof(head->group_summary), "Thinking");
+        int h = 36;
+        if (head->group_expanded) {
+            for (int j = start; j < start + count; j++)
+                h += chat_items[j].height + 6;
+        }
+        head->height = h;
+        for (int j = start + 1; j < start + count; j++)
+            chat_items[j].skip = 1;
+        i = start + count;
+    }
+}
+
 static void chat_recalc(void)
 {
-    chat_total_h = 20;
-    for (int i = 0; i < chat_count; i++) {
+    int was_bottom = chat_scroll >= chat_max_scroll() - 8;
+    for (int i = 0; i < chat_count; i++)
         chat_measure_item(&chat_items[i]);
+    build_work_groups();
+    if (chat_visible_start > chat_count)
+        chat_visible_start = chat_count;
+    while (chat_visible_start > 0 && chat_visible_start < chat_count &&
+           chat_items[chat_visible_start].skip)
+        chat_visible_start--;
+    chat_total_h = 40 + (chat_visible_start > 0 ? 36 : 0);
+    for (int i = chat_visible_start; i < chat_count; i++) {
+        if (chat_items[i].skip)
+            continue;
         chat_total_h += chat_items[i].height + 6;
     }
     int max = chat_max_scroll();
+    if (was_bottom)
+        chat_scroll = max;
     if (chat_scroll > max)
         chat_scroll = max;
     if (chat_scroll < 0)
@@ -1807,6 +1953,8 @@ static void chat_ensure_queued(const char *text, const char *message_id)
     char *copy = strdup(text);
     if (!copy)
         return;
+    parse_start_iso[0] = 0;
+    parse_end_iso[0] = 0;
     int before = chat_count;
     if (!chat_add(CK_USER, copy, NULL, "", 0))
         return;
@@ -1839,6 +1987,10 @@ static int chat_add(chat_kind kind, char *text, char *detail, char *time, int fa
     item->failed = failed;
     if (time)
         copy_text(item->time, sizeof(item->time), time);
+    if (parse_start_iso[0])
+        copy_text(item->start_iso, sizeof(item->start_iso), parse_start_iso);
+    if (parse_end_iso[0])
+        copy_text(item->end_iso, sizeof(item->end_iso), parse_end_iso);
     chat_count++;
     return 1;
 }
@@ -1920,6 +2072,42 @@ static char *attachment_summary(const char *js, jsmntok_t *t, int n, int obj)
     return count ? strdup(buf) : NULL;
 }
 
+static void chat_item_attachment(const char *js, jsmntok_t *t, int n, int obj,
+                                chat_item *it)
+{
+    jsmntok_t *arr = obj_get(js, t, n, obj, "attachments");
+    if (!arr || arr->type != JSMN_ARRAY)
+        return;
+    int ai = (int)(arr - t);
+    char first_id[120] = "", first_name[128] = "", first_mime[64] = "";
+    for (int i = ai + 1; i < n && t[i].start < arr->end; i++) {
+        if (t[i].parent != ai || t[i].type != JSMN_OBJECT)
+            continue;
+        char id[120] = "", name[128] = "", mime[64] = "";
+        tok_str(js, obj_get(js, t, n, i, "id"), id, sizeof(id));
+        tok_str(js, obj_get(js, t, n, i, "name"), name, sizeof(name));
+        tok_str(js, obj_get(js, t, n, i, "mimeType"), mime, sizeof(mime));
+        if (!id[0])
+            continue;
+        if (!first_id[0]) {
+            copy_text(first_id, sizeof(first_id), id);
+            copy_text(first_name, sizeof(first_name), name);
+            copy_text(first_mime, sizeof(first_mime), mime);
+        }
+        if (strncmp(mime, "image/", 6) == 0) {
+            copy_text(it->attach_id, sizeof(it->attach_id), id);
+            copy_text(it->attach_name, sizeof(it->attach_name), name);
+            copy_text(it->attach_mime, sizeof(it->attach_mime), mime);
+            return;
+        }
+    }
+    if (first_id[0]) {
+        copy_text(it->attach_id, sizeof(it->attach_id), first_id);
+        copy_text(it->attach_name, sizeof(it->attach_name), first_name);
+        copy_text(it->attach_mime, sizeof(it->attach_mime), first_mime);
+    }
+}
+
 static void parse_chat_item(const char *js, jsmntok_t *t, int n, int obj)
 {
     jsmntok_t *ty = obj_get(js, t, n, obj, "type");
@@ -1929,6 +2117,16 @@ static void parse_chat_item(const char *js, jsmntok_t *t, int n, int obj)
 
     char time[24];
     item_time_text(js, t, n, obj, time, sizeof(time));
+    parse_start_iso[0] = 0;
+    parse_end_iso[0] = 0;
+    jsmntok_t *ps = obj_get(js, t, n, obj, "startedAt");
+    if (!ps || ps->type != JSMN_STRING)
+        ps = obj_get(js, t, n, obj, "updatedAt");
+    jsmntok_t *pe = obj_get(js, t, n, obj, "completedAt");
+    if (!pe || pe->type != JSMN_STRING)
+        pe = obj_get(js, t, n, obj, "updatedAt");
+    tok_str(js, ps, parse_start_iso, sizeof(parse_start_iso));
+    tok_str(js, pe, parse_end_iso, sizeof(parse_end_iso));
     jsmntok_t *run = obj_get(js, t, n, obj, "runId");
     if (run && run->type == JSMN_STRING)
         tok_str(js, run, active_run_id, sizeof(active_run_id));
@@ -1945,6 +2143,7 @@ static void parse_chat_item(const char *js, jsmntok_t *t, int n, int obj)
         int before = chat_count;
         chat_add(kind, text, attachments, time, 0);
         if (chat_count > before) {
+            chat_item_attachment(js, t, n, obj, &chat_items[before]);
             if (kind == CK_USER)
                 tok_str(js, obj_get(js, t, n, obj, "messageId"),
                         chat_items[before].message_id,
@@ -2355,14 +2554,25 @@ static int http_post_api(const char *url, const char *body, char *out, size_t ca
 
 static void fetch_transcript(const char *thread_id)
 {
-    chat_clear();
-    active_run_id[0] = 0;
-    chat_state = 0;
-    chat_error[0] = 0;
-    chat_status[0] = 0;
-    redraw();
+    int silent = chat_silent_refresh;
+    int was_bottom = chat_scroll >= chat_max_scroll() - 8;
+    int old_scroll = chat_scroll;
+    int old_start = chat_visible_start;
+    if (!silent) {
+        chat_clear();
+        chat_reset_view = 1;
+        chat_state = 0;
+        chat_error[0] = 0;
+        chat_status[0] = 0;
+        redraw();
+    }
 
     if (!app.base[0] || !app.token[0] || !thread_id[0]) {
+        if (silent) {
+            copy_text(chat_status, sizeof(chat_status), "Refresh failed: no server.");
+            redraw();
+            return;
+        }
         chat_state = 2;
         copy_text(chat_error, sizeof(chat_error), "No server is saved on this reader.");
         redraw();
@@ -2374,6 +2584,11 @@ static void fetch_transcript(const char *thread_id)
              thread_id);
     char *body = (char *)malloc(CHAT_MAX_BODY);
     if (!body) {
+        if (silent) {
+            copy_text(chat_status, sizeof(chat_status), "Refresh failed: no memory.");
+            redraw();
+            return;
+        }
         chat_state = 2;
         copy_text(chat_error, sizeof(chat_error), "Not enough memory for this thread.");
         redraw();
@@ -2382,6 +2597,11 @@ static void fetch_transcript(const char *thread_id)
     int code = http_get_thread(url, body, CHAT_MAX_BODY);
     if (code != 200) {
         free(body);
+        if (silent) {
+            snprintf(chat_status, sizeof(chat_status), "Refresh failed (HTTP %d).", code);
+            redraw();
+            return;
+        }
         chat_state = 2;
         if (code < 0)
             snprintf(chat_error, sizeof(chat_error),
@@ -2397,6 +2617,11 @@ static void fetch_transcript(const char *thread_id)
     jsmntok_t *t = (jsmntok_t *)malloc(sizeof(jsmntok_t) * (size_t)max_tokens);
     if (!t) {
         free(body);
+        if (silent) {
+            copy_text(chat_status, sizeof(chat_status), "Refresh failed: no memory.");
+            redraw();
+            return;
+        }
         chat_state = 2;
         copy_text(chat_error, sizeof(chat_error), "Not enough memory for this thread.");
         redraw();
@@ -2408,12 +2633,20 @@ static void fetch_transcript(const char *thread_id)
     if (n < 1) {
         free(t);
         free(body);
+        if (silent) {
+            copy_text(chat_status, sizeof(chat_status), "Refresh failed: bad JSON.");
+            redraw();
+            return;
+        }
         chat_state = 2;
-        copy_text(chat_error, sizeof(chat_error), "The server sent a transcript the reader cannot read.");
+        copy_text(chat_error, sizeof(chat_error),
+                  "The server sent a transcript the reader cannot read.");
         redraw();
         return;
     }
 
+    chat_clear();
+    active_run_id[0] = 0;
     jsmntok_t *items = top_key(body, t, n, "items");
     if (items && items->type == JSMN_ARRAY) {
         int ai = (int)(items - t);
@@ -2429,13 +2662,46 @@ static void fetch_transcript(const char *thread_id)
     free(t);
     free(body);
 
+    if (chat_reset_view) {
+        int seen = 0;
+        int start = 0;
+        for (int i = chat_count - 1; i >= 0; i--) {
+            if (is_work_item(&chat_items[i]))
+                continue;
+            seen++;
+            if (seen >= 5) {
+                start = i;
+                break;
+            }
+        }
+        chat_visible_start = start;
+        chat_reset_view = 0;
+    } else {
+        chat_visible_start = old_start;
+    }
+
+    load_thumbnails();
     chat_recalc();
     if (chat_count == 0) {
         chat_state = 3;
+        chat_scroll = 0;
     } else {
         chat_state = 1;
-        chat_scroll = chat_max_scroll();
+        if (was_bottom)
+            chat_scroll = chat_max_scroll();
+        else if (silent)
+            chat_scroll = old_scroll;
+        else
+            chat_scroll = chat_max_scroll();
+        int max = chat_max_scroll();
+        if (chat_scroll > max)
+            chat_scroll = max;
+        if (chat_scroll < 0)
+            chat_scroll = 0;
     }
+    if (silent && chat_status[0] &&
+        (strncmp(chat_status, "Refresh failed", 14) == 0))
+        chat_status[0] = 0;
     redraw();
 }
 
@@ -2846,6 +3112,220 @@ static int ws_exchange(const char *request, char *reply, size_t reply_cap, char 
 }
 
 /* Archived threads leave the normal shell. Load them through the RPC. */
+static size_t file_write(char *ptr, size_t size, size_t nmemb, void *userdata)
+{
+    return fwrite(ptr, size, nmemb, (FILE *)userdata);
+}
+
+static int http_download(const char *url, const char *path, char *err, size_t err_size)
+{
+    CURL *curl = curl_easy_init();
+    if (!curl) {
+        copy_text(err, err_size, "could not start the download");
+        return 0;
+    }
+    FILE *f = fopen(path, "wb");
+    if (!f) {
+        curl_easy_cleanup(curl);
+        copy_text(err, err_size, "could not open the image file");
+        return 0;
+    }
+    struct curl_slist *headers = NULL;
+    headers = curl_slist_append(headers, "Accept: image/*,*/*");
+    if (app.gate_name[0] && app.gate_value[0]) {
+        char gate[400];
+        snprintf(gate, sizeof(gate), "%s: %s", app.gate_name, app.gate_value);
+        headers = curl_slist_append(headers, gate);
+    }
+    curl_easy_setopt(curl, CURLOPT_URL, url);
+    curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
+    curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
+    curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 10L);
+    curl_easy_setopt(curl, CURLOPT_TIMEOUT, 60L);
+    curl_easy_setopt(curl, CURLOPT_USERAGENT, "t3reader-pb629/0.5");
+    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, file_write);
+    curl_easy_setopt(curl, CURLOPT_WRITEDATA, f);
+    curl_easy_setopt(curl, CURLOPT_CAINFO, CA_BUNDLE);
+    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 1L);
+    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 2L);
+    CURLcode rc = curl_easy_perform(curl);
+    long code = 0;
+    curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &code);
+    curl_slist_free_all(headers);
+    curl_easy_cleanup(curl);
+    fclose(f);
+    if (rc != CURLE_OK) {
+        remove(path);
+        snprintf(err, err_size, "the image download failed (%s)", curl_easy_strerror(rc));
+        return 0;
+    }
+    if (code != 200) {
+        remove(path);
+        snprintf(err, err_size, "the image server answered HTTP %ld", code);
+        return 0;
+    }
+    struct stat st;
+    if (stat(path, &st) != 0 || st.st_size == 0) {
+        remove(path);
+        copy_text(err, err_size, "the image file is empty");
+        return 0;
+    }
+    return 1;
+}
+
+static int mint_attachment(const char *id, const char *name, const char *mime,
+                           char *url, size_t url_size, char *err, size_t err_size)
+{
+    char ename[400], emime[160];
+    json_escape(name, ename, sizeof(ename));
+    json_escape(mime, emime, sizeof(emime));
+    char payload[1600];
+    snprintf(payload, sizeof(payload),
+             "{\"resource\":{\"_tag\":\"attachment\",\"attachmentId\":\"%s\","
+             "\"fileName\":\"%s\",\"mimeType\":\"%s\",\"disposition\":\"inline\"}}",
+             id, ename, emime);
+    char request[1800];
+    snprintf(request, sizeof(request),
+             "{\"_tag\":\"Request\",\"id\":\"1\",\"tag\":\"assets.createUrl\","
+             "\"payload\":%s,\"headers\":[]}",
+             payload);
+    char *reply = (char *)malloc(65536);
+    if (!reply) {
+        copy_text(err, err_size, "not enough memory");
+        return 0;
+    }
+    if (!ws_exchange(request, reply, 65536, err, err_size)) {
+        free(reply);
+        return 0;
+    }
+    jsmntok_t et[4096];
+    int ec = json_parse(reply, et);
+    char rel[4096] = "";
+    if (ec > 0)
+        json_string(reply, et, ec, "relativeUrl", rel, sizeof(rel));
+    free(reply);
+    if (!rel[0]) {
+        copy_text(err, err_size, "the server returned no image address");
+        return 0;
+    }
+    if (rel[0] == '/')
+        snprintf(url, url_size, "%s%s", app.base, rel);
+    else
+        snprintf(url, url_size, "%s", rel);
+    return 1;
+}
+
+static void load_thumbnails(void)
+{
+    int slot = 0;
+    for (int i = 0; i < chat_count && slot < 6; i++) {
+        chat_item *it = &chat_items[i];
+        if (!it->attach_id[0] || strncmp(it->attach_mime, "image/", 6) != 0)
+            continue;
+        char url[4600], err[180], path[220];
+        if (mint_attachment(it->attach_id, it->attach_name, it->attach_mime, url,
+                            sizeof(url), err, sizeof(err))) {
+            snprintf(path, sizeof(path), "%s/thumb_%d.tmp", APP_DIR, slot);
+            if (http_download(url, path, err, sizeof(err))) {
+                if (strstr(it->attach_mime, "png"))
+                    it->thumb = LoadPNGStretch(path, 240, 160, 1, 0);
+                else
+                    it->thumb = LoadJPEG(path, 240, 160, 64, 128, 1);
+            }
+        }
+        slot++;
+    }
+}
+
+static void open_attachment(const char *id, const char *name, const char *mime)
+{
+    copy_text(attachment_title, sizeof(attachment_title), name);
+    attachment_error[0] = 0;
+    attachment_state = 0;
+    attachment_bmp = NULL;
+    attachment_zoom = 0;
+    attachment_last_tap = 0;
+    app.status = ST_ATTACHMENT;
+    redraw();
+
+    if (strncmp(mime, "image/", 6) != 0) {
+        attachment_state = 2;
+        copy_text(attachment_error, sizeof(attachment_error),
+                  "Only images can be shown on this reader.");
+        redraw();
+        return;
+    }
+
+    char ename[400], emime[160];
+    json_escape(name, ename, sizeof(ename));
+    json_escape(mime, emime, sizeof(emime));
+    char payload[1600];
+    snprintf(payload, sizeof(payload),
+             "{\"resource\":{\"_tag\":\"attachment\",\"attachmentId\":\"%s\","
+             "\"fileName\":\"%s\",\"mimeType\":\"%s\",\"disposition\":\"inline\"}}",
+             id, ename, emime);
+    char request[1800];
+    snprintf(request, sizeof(request),
+             "{\"_tag\":\"Request\",\"id\":\"1\",\"tag\":\"assets.createUrl\","
+             "\"payload\":%s,\"headers\":[]}",
+             payload);
+    char *reply = (char *)malloc(65536);
+    if (!reply) {
+        attachment_state = 2;
+        copy_text(attachment_error, sizeof(attachment_error), "Not enough memory.");
+        redraw();
+        return;
+    }
+    char err[220] = "";
+    if (!ws_exchange(request, reply, 65536, err, sizeof(err))) {
+        free(reply);
+        attachment_state = 2;
+        snprintf(attachment_error, sizeof(attachment_error),
+                 "Could not open the attachment: %s.", err);
+        redraw();
+        return;
+    }
+    jsmntok_t et[4096];
+    int ec = json_parse(reply, et);
+    char rel[4096] = "";
+    if (ec > 0)
+        json_string(reply, et, ec, "relativeUrl", rel, sizeof(rel));
+    free(reply);
+    if (!rel[0]) {
+        attachment_state = 2;
+        copy_text(attachment_error, sizeof(attachment_error),
+                  "The server did not return an image address.");
+        redraw();
+        return;
+    }
+    char url[4600];
+    if (rel[0] == '/')
+        snprintf(url, sizeof(url), "%s%s", app.base, rel);
+    else
+        snprintf(url, sizeof(url), "%s", rel);
+    char path[220];
+    snprintf(path, sizeof(path), "%s/attachment.tmp", APP_DIR);
+    if (!http_download(url, path, err, sizeof(err))) {
+        attachment_state = 2;
+        snprintf(attachment_error, sizeof(attachment_error), "%s.", err);
+        redraw();
+        return;
+    }
+    if (strstr(mime, "png"))
+        attachment_bmp = LoadPNGStretch(path, 1400, 1400, 1, 0);
+    else
+        attachment_bmp = LoadJPEG(path, 1400, 1400, 64, 128, 1);
+    if (!attachment_bmp) {
+        attachment_state = 2;
+        copy_text(attachment_error, sizeof(attachment_error),
+                  "The reader could not decode this image.");
+        redraw();
+        return;
+    }
+    attachment_state = 1;
+    redraw();
+}
+
 static void fetch_archived(void)
 {
     for (int i = 0; i < local_archived_count && thread_count < MAX_THREADS; i++) {
@@ -3013,6 +3493,8 @@ static void open_thread(int index)
     cur_valid = 1;
     list_scroll_saved = scroll_y;
     chat_scroll = 0;
+    chat_visible_start = 0;
+    chat_reset_view = 1;
     app.status = ST_THREAD;
     fetch_transcript(cur_thread.id);
 }
@@ -3777,18 +4259,32 @@ static void add_chat_zone(chat_zone_kind kind, int x, int y, int w, int h,
         copy_text(z->run_id, sizeof(z->run_id), run);
 }
 
-static void draw_attachment_line(const char *s, int x, int y, int width)
+static void draw_attachment_line(const char *s, int x, int y, int width, int openable)
 {
     if (!s || !s[0])
         return;
     draw_icon_soft(IC_PAPERCLIP, x, y + 2, 18);
+    int text_w = width - 26 - (openable ? 22 : 0);
     SetFont(font_small, COL_2);
     char fit[420];
-    fit_text(s, width - 26, fit, sizeof(fit));
-    DrawTextRect(x + 26, y, width - 26, 22, fit, ALIGN_LEFT | VALIGN_TOP);
+    fit_text(s, text_w, fit, sizeof(fit));
+    DrawTextRect(x + 26, y, text_w, 22, fit, ALIGN_LEFT | VALIGN_TOP);
+    if (openable)
+        draw_icon_soft(IC_CHEV_R, x + width - 18, y + 2, 18);
 }
 
-static void draw_chat_item(chat_item *item, int y)
+static void add_attachment_zone(int x, int y, int w, int h, const chat_item *item)
+{
+    add_chat_zone(CZ_ATTACHMENT, x, y, w, h, NULL, NULL, NULL, NULL);
+    if (chat_zone_count > 0) {
+        chat_zone *z = &chat_zones[chat_zone_count - 1];
+        copy_text(z->attach_id, sizeof(z->attach_id), item->attach_id);
+        copy_text(z->attach_name, sizeof(z->attach_name), item->attach_name);
+        copy_text(z->attach_mime, sizeof(z->attach_mime), item->attach_mime);
+    }
+}
+
+static void draw_chat_content(chat_item *item, int y)
 {
     int w = ScreenWidth();
     if (item->kind == CK_USER) {
@@ -3805,9 +4301,20 @@ static void draw_chat_item(chat_item *item, int y)
         DrawTextRect(bx + 16, y + 10, bw - 32, 22, label, ALIGN_LEFT | VALIGN_TOP);
         draw_wrapped(item->text, font_body, COL_FG, bx + 16, y + 36, bw - 32, 30,
                      y + item->height - 8);
+        int th = text_height(item->text, font_body, bw - 32, 30);
+        int ay = y + 36 + th + 4;
+        if (item->thumb) {
+            int tw = item->thumb->width, thh = item->thumb->height;
+            draw_round_rect(bx + 16, ay, tw + 2, thh + 2, 4);
+            StretchBitmap(bx + 17, ay + 1, tw, thh, item->thumb, 0);
+            add_attachment_zone(bx + 16, ay, tw + 2, thh + 2, item);
+            ay += thh + 10;
+        }
         if (item->detail && item->detail[0]) {
-            int th = text_height(item->text, font_body, bw - 32, 30);
-            draw_attachment_line(item->detail, bx + 16, y + 36 + th + 2, bw - 32);
+            draw_attachment_line(item->detail, bx + 16, ay, bw - 32,
+                                 item->attach_id[0] != 0);
+            if (item->attach_id[0])
+                add_attachment_zone(bx + 16, ay - 2, bw - 32, 26, item);
         }
         return;
     }
@@ -3821,9 +4328,20 @@ static void draw_chat_item(chat_item *item, int y)
         DrawTextRect(32, y + 2, w - 64, 22, label, ALIGN_LEFT | VALIGN_TOP);
         draw_wrapped(item->text, font_body, COL_FG, 32, y + 26, w - 64, 30,
                      y + item->height);
+        int th = text_height(item->text, font_body, w - 64, 30);
+        int ay = y + 26 + th + 4;
+        if (item->thumb) {
+            int tw = item->thumb->width, thh = item->thumb->height;
+            draw_round_rect(32, ay, tw + 2, thh + 2, 4);
+            StretchBitmap(33, ay + 1, tw, thh, item->thumb, 0);
+            add_attachment_zone(32, ay, tw + 2, thh + 2, item);
+            ay += thh + 10;
+        }
         if (item->detail && item->detail[0]) {
-            int th = text_height(item->text, font_body, w - 64, 30);
-            draw_attachment_line(item->detail, 32, y + 26 + th + 2, w - 64);
+            draw_attachment_line(item->detail, 32, ay, w - 64,
+                                 item->attach_id[0] != 0);
+            if (item->attach_id[0])
+                add_attachment_zone(32, ay - 2, w - 64, 26, item);
         }
         return;
     }
@@ -3946,6 +4464,38 @@ static void draw_chat_item(chat_item *item, int y)
                  y + item->height);
 }
 
+static void draw_chat_item(chat_item *item, int y)
+{
+    if (item->skip)
+        return;
+    if (item->group_head) {
+        int head = (int)(item - chat_items);
+        int working = strncmp(item->group_summary, "Working", 7) == 0;
+        draw_icon_soft(working ? IC_CIRCLE_DASHED : IC_CLOCK, 30, y + 7, 22);
+        SetFont(font_small, COL_2);
+        char fit[120];
+        fit_text(item->group_summary, 610, fit, sizeof(fit));
+        DrawTextRect(60, y + 5, 610, 26, fit, ALIGN_LEFT | VALIGN_TOP);
+        draw_icon_soft(item->group_expanded ? IC_CHEV_D : IC_CHEV_R, 704, y + 7, 22);
+        DrawLine(24, y + 35, 734, y + 35, COL_LINE);
+        if (group_zone_count < MAX_CHAT_ITEMS) {
+            group_y[group_zone_count] = y;
+            group_h[group_zone_count] = 36;
+            group_idx[group_zone_count] = head;
+            group_zone_count++;
+        }
+        if (item->group_expanded) {
+            int yy = y + 38;
+            for (int j = head; j < head + item->group_count; j++) {
+                draw_chat_content(&chat_items[j], yy);
+                yy += chat_items[j].height + 6;
+            }
+        }
+        return;
+    }
+    draw_chat_content(item, y);
+}
+
 static void draw_thread_header(void)
 {
     int w = ScreenWidth();
@@ -3990,10 +4540,13 @@ static void draw_thread(void)
     clear_canvas();
     chat_zone_count = 0;
     reason_count = 0;
+    group_zone_count = 0;
+    load_more_visible = 0;
     draw_thread_header();
 
     if (chat_state == 0) {
-        draw_centered(0, 380, w, 40, "Loading transcript...", font_body, COL_2);
+        draw_icon_soft(IC_REFRESH, (w - 40) / 2, 330, 40);
+        draw_centered(0, 390, w, 40, "Loading transcript...", font_body, COL_2);
     } else if (chat_state == 2) {
         draw_icon(IC_ALERT, (w - 40) / 2, 300, 40);
         char fit[240];
@@ -4007,8 +4560,20 @@ static void draw_thread(void)
                       font_small, COL_2);
     } else {
         int y = CHAT_VIEW_TOP + 10 - chat_scroll;
+        load_more_visible = chat_visible_start > 0;
+        if (load_more_visible) {
+            load_more_y = y;
+            draw_round_rect(24, y, 710, 32, 8);
+            draw_icon_soft(IC_CHEV_D, 40, y + 6, 20);
+            SetFont(font_small, COL_2);
+            DrawTextRect(70, y + 5, 600, 22, "Load older messages",
+                         ALIGN_LEFT | VALIGN_TOP);
+            y += 36;
+        }
         SetClip(0, CHAT_VIEW_TOP, w, CHAT_VIEW_H);
-        for (int i = 0; i < chat_count; i++) {
+        for (int i = chat_visible_start; i < chat_count; i++) {
+            if (chat_items[i].skip)
+                continue;
             int h = chat_items[i].height;
             if (y + h >= CHAT_VIEW_TOP && y <= CHAT_VIEW_BOTTOM) {
                 draw_chat_item(&chat_items[i], y);
@@ -4020,13 +4585,6 @@ static void draw_thread(void)
                 }
             }
             y += h + 6;
-        }
-        if (cur_valid && cur_thread.working && y > CHAT_VIEW_TOP && y < CHAT_VIEW_BOTTOM) {
-            char elapsed[40];
-            elapsed_text(cur_thread.started, elapsed, sizeof(elapsed));
-            draw_icon(IC_CIRCLE_DASHED, 32, y + 4, 22);
-            SetFont(font_small, COL_2);
-            DrawTextRect(62, y + 2, 300, 26, elapsed, ALIGN_LEFT | VALIGN_TOP);
         }
         SetClip(0, 0, w, ScreenHeight());
     }
@@ -4052,11 +4610,6 @@ static void draw_thread(void)
         char fit[300];
         fit_text(chat_status, 710, fit, sizeof(fit));
         DrawTextRect(24, 880, 710, 22, fit, ALIGN_LEFT | VALIGN_TOP);
-    } else if (show_stop) {
-        char elapsed[40];
-        elapsed_text(cur_thread.started, elapsed, sizeof(elapsed));
-        SetFont(font_small, COL_2);
-        DrawTextRect(24, 880, 500, 22, elapsed, ALIGN_LEFT | VALIGN_TOP);
     }
 
     int composer_w = show_stop ? 570 : 710;
@@ -4079,6 +4632,61 @@ static void draw_thread(void)
                       active_run_id);
     }
 
+    FullUpdate();
+}
+
+static void draw_attachment(void)
+{
+    int w = ScreenWidth();
+    clear_canvas();
+    draw_icon(IC_ARROW_LEFT, 24, 22, 40);
+    SetFont(font_status, COL_FG);
+    DrawTextRect(82, 6, 500, 42, "Attachment", ALIGN_LEFT | VALIGN_TOP);
+    SetFont(font_small, COL_2);
+    char fit[220];
+    fit_text(attachment_title[0] ? attachment_title : "Image", 600, fit, sizeof(fit));
+    DrawTextRect(84, 50, 620, 22, fit, ALIGN_LEFT | VALIGN_TOP);
+    DrawLine(24, 94, 734, 94, COL_LINE);
+
+    if (attachment_state == 0) {
+        draw_centered(0, 380, w, 40, "Loading image...", font_body, COL_2);
+    } else if (attachment_state == 2) {
+        draw_icon(IC_ALERT, (w - 40) / 2, 260, 40);
+        draw_wrapped(attachment_error[0] ? attachment_error : "Could not open this image.",
+                     font_body, COL_FG, 40, 320, 678, 28, 500);
+        draw_centered(0, 520, w, 30, "Tap the back arrow to return.", font_small, COL_2);
+    } else if (attachment_bmp) {
+        int nat_w = attachment_bmp->width;
+        int nat_h = attachment_bmp->height;
+        int fit_w = nat_w, fit_h = nat_h;
+        if (fit_w > 700 || fit_h > 780) {
+            if (fit_w * 780 > fit_h * 700) {
+                fit_w = 700;
+                fit_h = nat_h * 700 / (nat_w ? nat_w : 1);
+            } else {
+                fit_h = 780;
+                fit_w = nat_w * 780 / (nat_h ? nat_h : 1);
+            }
+        }
+        int dw = fit_w, dh = fit_h;
+        if (attachment_zoom) {
+            dw = nat_w;
+            dh = nat_h;
+            if (dw < 758 && dh < 800) {
+                dw *= 2;
+                dh *= 2;
+            }
+        }
+        int x = (w - dw) / 2;
+        int y = 110 + (860 - dh) / 2;
+        if (y < 110)
+            y = 110;
+        StretchBitmap(x, y, dw, dh, attachment_bmp, 0);
+        SetFont(font_small, COL_2);
+        DrawTextRect(24, 986, 710, 22,
+                     attachment_zoom ? "Double tap to fit" : "Double tap to zoom",
+                     ALIGN_LEFT | VALIGN_TOP);
+    }
     FullUpdate();
 }
 
@@ -4472,6 +5080,22 @@ static void refresh_threads(void)
     redraw();
 }
 
+static void thread_refresh_tick(void)
+{
+    int delay = app.refresh_ms > 0 ? app.refresh_ms : 5000;
+    SetWeakTimer("threadrefresh", thread_refresh_tick, delay);
+    if (app.status != ST_THREAD || !cur_valid || !cur_thread.working)
+        return;
+    if (chat_sending || hold_active || chat_state == 0 || chat_state == 2)
+        return;
+    int was_bottom = chat_scroll >= chat_max_scroll() - 8;
+    if (was_bottom)
+        chat_reset_view = 1;
+    chat_silent_refresh = 1;
+    fetch_transcript(cur_thread.id);
+    chat_silent_refresh = 0;
+}
+
 static void refresh_tick(void)
 {
     SetWeakTimer("refreshtick", refresh_tick, 60000);
@@ -4570,6 +5194,10 @@ static const char *status_text(void)
         return "Thread";
     case ST_ACTIONS:
         return "Thread actions";
+    case ST_ATTACHMENT:
+        return "Attachment";
+    case ST_REFRESH:
+        return "Auto refresh";
     case ST_ERROR:
         return "Problem";
     }
@@ -4590,6 +5218,84 @@ static void settings_row(int y, const char *label, const char *value)
     char fit[300];
     fit_text(value, 500, fit, sizeof(fit));
     DrawTextRect(190, y, 520, 30, fit, ALIGN_LEFT | VALIGN_TOP);
+}
+
+static void refresh_done(char *text)
+{
+    if (!text || !text[0]) {
+        redraw();
+        return;
+    }
+    int ms = atoi(text);
+    if (ms < 100)
+        ms = 100;
+    if (ms > 600000)
+        ms = 600000;
+    app.refresh_ms = ms;
+    config_save();
+    SetWeakTimer("threadrefresh", thread_refresh_tick, app.refresh_ms);
+    redraw();
+}
+
+static void open_refresh_keyboard(void)
+{
+    snprintf(refresh_buf, sizeof(refresh_buf), "%d",
+             app.refresh_ms > 0 ? app.refresh_ms : 5000);
+    OpenKeyboard("Auto refresh (ms)", refresh_buf, sizeof(refresh_buf) - 1, 0,
+                 refresh_done);
+}
+
+static void draw_refresh(void)
+{
+    clear_canvas();
+    draw_icon(IC_ARROW_LEFT, 24, 24, 40);
+    SetFont(font_title, COL_FG);
+    DrawTextRect(84, 20, 500, 56, "Auto refresh", ALIGN_LEFT | VALIGN_TOP);
+    SetFont(font_small, COL_2);
+    DrawTextRect(30, 92, 700, 30, "Thread updates while the agent works.",
+                 ALIGN_LEFT | VALIGN_TOP);
+
+    static const int presets[] = {1000, 2000, 5000, 10000, 30000, 60000};
+    static const char *labels[] = {"1 second", "2 seconds", "5 seconds", "10 seconds",
+                                   "30 seconds", "1 minute"};
+    refresh_row_count = 0;
+    int y = 140;
+    for (int i = 0; i < 6; i++) {
+        draw_round_rect(24, y, 710, 56, 10);
+        SetFont(font_body, COL_FG);
+        DrawTextRect(44, y + 12, 500, 32, labels[i], ALIGN_LEFT | VALIGN_TOP);
+        if (app.refresh_ms == presets[i])
+            draw_icon(IC_CHECK, 690, y + 15, 26);
+        if (refresh_row_count < 8) {
+            refresh_row_y[refresh_row_count] = y;
+            refresh_row_ms[refresh_row_count] = presets[i];
+            refresh_row_count++;
+        }
+        y += 66;
+    }
+    draw_round_rect(24, y, 710, 56, 10);
+    char custom[80];
+    int is_preset = 0;
+    for (int i = 0; i < 6; i++)
+        if (app.refresh_ms == presets[i])
+            is_preset = 1;
+    if (is_preset)
+        copy_text(custom, sizeof(custom), "Custom...");
+    else
+        snprintf(custom, sizeof(custom), "Custom (%d ms)", app.refresh_ms);
+    SetFont(font_body, COL_FG);
+    DrawTextRect(44, y + 12, 600, 32, custom, ALIGN_LEFT | VALIGN_TOP);
+    if (!is_preset)
+        draw_icon(IC_CHECK, 690, y + 15, 26);
+    if (refresh_row_count < 8) {
+        refresh_row_y[refresh_row_count] = y;
+        refresh_row_ms[refresh_row_count] = -1;
+        refresh_row_count++;
+    }
+    SetFont(font_small, COL_2);
+    DrawTextRect(24, 960, 710, 26, "Custom accepts 100 to 600000 ms.",
+                 ALIGN_LEFT | VALIGN_TOP);
+    FullUpdate();
 }
 
 static void draw_settings(void)
@@ -4614,18 +5320,27 @@ static void draw_settings(void)
     draw_button(24, 456, 710, 64, "Pair with link");
     draw_button(24, 532, 710, 64,
                 app.clerk_token[0] ? "T3 Connect machines" : "T3 Connect sign-in");
+    char rl[80];
+    int rms = app.refresh_ms > 0 ? app.refresh_ms : 5000;
+    if (rms % 60000 == 0)
+        snprintf(rl, sizeof(rl), "Auto refresh: %d min", rms / 60000);
+    else if (rms % 1000 == 0)
+        snprintf(rl, sizeof(rl), "Auto refresh: %d s", rms / 1000);
+    else
+        snprintf(rl, sizeof(rl), "Auto refresh: %d ms", rms);
+    draw_button(24, 608, 710, 64, rl);
 
     SetFont(font_status, COL_2);
-    DrawTextRect(30, 630, 400, 46, "Machine", ALIGN_LEFT | VALIGN_TOP);
-    draw_round_rect(24, 680, 710, 150, 12);
-    settings_row(700, "Machine", app.label[0] ? app.label : "unknown");
-    settings_row(744, "Environment",
+    DrawTextRect(30, 686, 400, 40, "Machine", ALIGN_LEFT | VALIGN_TOP);
+    draw_round_rect(24, 730, 710, 150, 12);
+    settings_row(750, "Machine", app.label[0] ? app.label : "unknown");
+    settings_row(794, "Environment",
                  app.environment_id[0] ? app.environment_id : "unknown");
-    settings_row(788, "Version", app.version[0] ? app.version : "unknown");
+    settings_row(838, "Version", app.version[0] ? app.version : "unknown");
 
-    draw_button(24, 870, 710, 64, "Refresh threads");
+    draw_button(24, 900, 710, 64, "Refresh threads");
     SetFont(font_small, COL_2);
-    DrawTextRect(30, 960, w - 60, 26, "Home = exit", ALIGN_LEFT | VALIGN_TOP);
+    DrawTextRect(30, 984, w - 60, 24, "Home = exit", ALIGN_LEFT | VALIGN_TOP);
     FullUpdate();
 }
 
@@ -4654,6 +5369,14 @@ static void load_icon(void)
 
 static void draw_all(void)
 {
+    if (app.status == ST_ATTACHMENT) {
+        draw_attachment();
+        return;
+    }
+    if (app.status == ST_REFRESH) {
+        draw_refresh();
+        return;
+    }
     if (app.status == ST_ACTIONS) {
         draw_actions();
         return;
@@ -4877,6 +5600,25 @@ static void handle_touch(int x, int y)
         }
         return;
     }
+    if (app.status == ST_ATTACHMENT) {
+        if (inside(x, y, 16, 16, 70, 64)) {
+            attachment_zoom = 0;
+            app.status = ST_THREAD;
+            redraw();
+            return;
+        }
+        if (attachment_state == 1 && attachment_bmp) {
+            long now = now_ms();
+            if (attachment_last_tap && now - attachment_last_tap < 400) {
+                attachment_zoom = !attachment_zoom;
+                attachment_last_tap = 0;
+            } else {
+                attachment_last_tap = now;
+            }
+            redraw();
+        }
+        return;
+    }
     if (app.status == ST_ACTIONS) {
         if (inside(x, y, 16, 16, 70, 64)) {
             if (sheet_page == 0)
@@ -4957,7 +5699,25 @@ static void handle_touch(int x, int y)
                 thread_retry(z->run_id);
             else if (z->kind == CZ_STOP)
                 thread_stop();
+            else if (z->kind == CZ_ATTACHMENT)
+                open_attachment(z->attach_id, z->attach_name, z->attach_mime);
             return;
+        }
+        if (load_more_visible && inside(x, y, 24, load_more_y, 710, 32)) {
+            chat_visible_start = chat_visible_start > 10 ? chat_visible_start - 10 : 0;
+            chat_recalc();
+            chat_scroll = 0;
+            redraw();
+            return;
+        }
+        for (int i = 0; i < group_zone_count; i++) {
+            if (inside(x, y, 24, group_y[i], 710, group_h[i])) {
+                chat_items[group_idx[i]].group_expanded =
+                    !chat_items[group_idx[i]].group_expanded;
+                chat_recalc();
+                redraw();
+                return;
+            }
         }
         for (int i = 0; i < reason_count; i++) {
             if (inside(x, y, 24, reason_y[i], 710, reason_h[i])) {
@@ -4969,6 +5729,27 @@ static void handle_touch(int x, int y)
         }
         if (inside(x, y, 24, COMPOSER_Y, 710, COMPOSER_H)) {
             open_composer_keyboard();
+            return;
+        }
+        return;
+    }
+    if (app.status == ST_REFRESH) {
+        if (inside(x, y, 24, 16, 70, 64)) {
+            app.status = ST_SETTINGS;
+            redraw();
+            return;
+        }
+        for (int i = 0; i < refresh_row_count; i++) {
+            if (!inside(x, y, 24, refresh_row_y[i], 710, 56))
+                continue;
+            if (refresh_row_ms[i] < 0) {
+                open_refresh_keyboard();
+            } else {
+                app.refresh_ms = refresh_row_ms[i];
+                config_save();
+                SetWeakTimer("threadrefresh", thread_refresh_tick, app.refresh_ms);
+                redraw();
+            }
             return;
         }
         return;
@@ -5000,7 +5781,12 @@ static void handle_touch(int x, int y)
                 start_device_login();
             return;
         }
-        if (inside(x, y, 24, 870, 710, 64)) {
+        if (inside(x, y, 24, 608, 710, 64)) {
+            app.status = ST_REFRESH;
+            redraw();
+            return;
+        }
+        if (inside(x, y, 24, 900, 710, 64)) {
             fetch_threads();
             app.status = ST_CONNECTED;
             redraw();
@@ -5140,6 +5926,7 @@ static int main_handler(int type, int par1, int par2)
         load_icons();
         config_load();
         SetWeakTimer("refreshtick", refresh_tick, 60000);
+        SetWeakTimer("threadrefresh", thread_refresh_tick, app.refresh_ms > 0 ? app.refresh_ms : 5000);
         pthread_t th;
         if (pthread_create(&th, NULL, setup_server, NULL) == 0)
             pthread_detach(th);

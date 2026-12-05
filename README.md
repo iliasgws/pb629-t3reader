@@ -32,6 +32,12 @@ change recipes, invariants and the validation loop. The documentation index is
 | ![Plan](docs/screenshots/plan.png) | ![Question](docs/screenshots/question.png) |
 | **Attachments** | **Error and retry** |
 | ![Attachments](docs/screenshots/attachments.png) | ![Error](docs/screenshots/error.png) |
+| **Work groups** | **Last five messages** |
+| ![Work groups](docs/screenshots/work-groups.png) | ![Last five](docs/screenshots/last-five.png) |
+| **Inline image** | **Full image** |
+| ![Inline image](docs/screenshots/inline-image.png) | ![Image viewer](docs/screenshots/image-viewer.png) |
+| **Zoomed image** | **Auto refresh setting** |
+| ![Image zoom](docs/screenshots/image-zoom.png) | ![Refresh setting](docs/screenshots/refresh-setting.png) |
 
 | Working section | Project picker |
 |---|---|
@@ -60,7 +66,13 @@ The app also has its own icon in the reader's app library:
 - Open a thread from a card or a settled row. The list scroll position is kept.
 - Show the real transcript: user messages, assistant messages, tool calls,
   file edits, errors and notices. Long text wraps.
-- Show reasoning as a compact **Thinking** row. Tap it to expand or collapse.
+- Group reasoning, commands and file edits into one **Worked for …** or
+  **Used N tools** row. Tap the row to expand the details.
+- Open on the last five messages. Tap **Load older messages** for more.
+- Show image attachments as low-resolution thumbnails in the message.
+  Tap one to open the full image. Double-tap the full image to zoom or fit.
+- Refresh a working thread automatically. The delay is set in Settings, from
+  100 ms to 10 minutes. The default is 5 seconds.
 - Show the thread title, project, machine, status and relative time.
 - Send a follow-up from the composer. The app gets a WebSocket ticket, opens
   the socket, and sends `message.dispatch`.
@@ -79,12 +91,15 @@ The app also has its own icon in the reader's app library:
 - Show the run status and a Stop button near the composer.
 - Follow the reader's dark mode. One palette covers the whole app.
 - Show connection and machine details in Settings.
+- Set the auto-refresh delay in **Settings → Auto refresh**.
 - Refresh the thread list.
 - Appear as **T3 Code** with the T3 icon in the app library.
 
 ## What does not work yet
 
 - The composer sends text only. It does not send files or pictures.
+- Auto refresh is a poll, not a live stream. Each tick downloads the full
+  transcript.
 - This account had no pending approval or proposed plan during the test. The
   renderers and commands exist, but they were not exercised with real data.
 - Approve and Deny buttons are built from the server's approval options. No
