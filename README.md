@@ -9,6 +9,10 @@ computer. The reader is the client.
 Target device: PocketBook Verse, model PB629. Do not expect it to run on other
 models.
 
+**For agents:** read [AGENTS.md](AGENTS.md) first. It has the source map,
+change recipes, invariants and the validation loop. The documentation index is
+[docs/README.md](docs/README.md).
+
 ## Screenshots
 
 ![Thread list](docs/screenshots/home.png)
