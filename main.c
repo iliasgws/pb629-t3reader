@@ -69,6 +69,7 @@ typedef enum {
     ST_SIGNED_IN,
     ST_RELAY,
     ST_SETTINGS,
+    ST_PROJECTS,
     ST_ERROR
 } status_t;
 
@@ -107,9 +108,11 @@ typedef struct {
     char title[160];
     char project[96];
     char updated[32];
+    char started[32];
     char machine[48];
     int settled;
     int snoozed;
+    int working;
 } thread_row;
 
 static thread_row threads[MAX_THREADS];
@@ -118,14 +121,25 @@ static struct { char id[64]; char title[96]; } projects[MAX_PROJECTS];
 static int project_count;
 static int scroll_y;
 static int content_height;
-static int sec_open[3] = {1, 0, 1};
-static int sec_y[3];
+static int sec_open[4] = {1, 1, 0, 1};
+static int sec_y[4];
 static int drag_y = -1;
+static char filter_project[64];
+static char filter_label[96];
+static int card_y[MAX_THREADS];
+static int card_thread[MAX_THREADS];
+static int card_count;
+static struct {
+    int y;
+    char id[64];
+    char label[96];
+} proj_rows[80];
+static int proj_row_count;
 
 enum {
     IC_SEARCH, IC_FOLDER, IC_PEN, IC_FUNNEL, IC_SETTINGS, IC_MONITOR,
     IC_ALARM, IC_CHECK, IC_CHEV_D, IC_CHEV_R, IC_UNDO, IC_ARROW_LEFT,
-    IC_REFRESH, IC_COUNT
+    IC_REFRESH, IC_CIRCLE_DASHED, IC_COUNT
 };
 static ibitmap *icon_bmps[IC_COUNT];
 
@@ -1258,6 +1272,10 @@ static void fetch_threads(void)
             jsmntok_t *upd = obj_get(body, t, n, i, "updatedAt");
             jsmntok_t *set = obj_get(body, t, n, i, "settledAt");
             jsmntok_t *sno = obj_get(body, t, n, i, "snoozedUntil");
+            jsmntok_t *status = obj_get(body, t, n, i, "status");
+            jsmntok_t *arun = obj_get(body, t, n, i, "activityRunStatus");
+            jsmntok_t *start = obj_get(body, t, n, i, "activityRunStartedAt");
+            jsmntok_t *lstart = obj_get(body, t, n, i, "latestRunStartedAt");
             if (!tok_str(body, id, r->id, sizeof(r->id)))
                 continue;
             tok_str(body, title, r->title, sizeof(r->title));
@@ -1265,6 +1283,12 @@ static void fetch_threads(void)
             tok_str(body, upd, r->updated, sizeof(r->updated));
             r->settled = set && set->type == JSMN_STRING;
             r->snoozed = sno && sno->type == JSMN_STRING;
+            char st[32] = "", ar[32] = "";
+            tok_str(body, status, st, sizeof(st));
+            tok_str(body, arun, ar, sizeof(ar));
+            r->working = strcmp(st, "running") == 0 || strcmp(ar, "running") == 0;
+            if (!tok_str(body, start, r->started, sizeof(r->started)))
+                tok_str(body, lstart, r->started, sizeof(r->started));
             copy_text(r->project, sizeof(r->project), project_title(r->project_id));
             copy_text(r->machine, sizeof(r->machine), app.label[0] ? app.label : "server");
             thread_count++;
@@ -1339,16 +1363,47 @@ static void initials(const char *text, char *out, size_t size)
     }
 }
 
-static int draw_section(const char *title, int count, int y, int open)
+static int draw_section(const char *title, int count, int y, int open, int icon)
 {
+    int tx = 24;
+    if (icon >= 0) {
+        draw_icon(icon, 24, y + 10, 26);
+        tx = 58;
+    }
     SetFont(font_status, DGRAY);
-    DrawTextRect(24, y, 460, 46, title, ALIGN_LEFT | VALIGN_TOP);
+    DrawTextRect(tx, y, 400, 46, title, ALIGN_LEFT | VALIGN_TOP);
     char buf[16];
     snprintf(buf, sizeof(buf), "%d", count);
     SetFont(font_body, DGRAY);
     DrawTextRect(620, y + 10, 50, 30, buf, ALIGN_RIGHT | VALIGN_TOP);
     draw_icon(open ? IC_CHEV_D : IC_CHEV_R, 690, y + 8, 28);
     return y + 54;
+}
+
+static void elapsed_text(const char *iso, char *out, size_t size)
+{
+    out[0] = 0;
+    int Y, M, D, h, m, s;
+    if (sscanf(iso, "%d-%d-%dT%d:%d:%d", &Y, &M, &D, &h, &m, &s) < 5)
+        return;
+    struct tm tm;
+    memset(&tm, 0, sizeof(tm));
+    tm.tm_year = Y - 1900;
+    tm.tm_mon = M - 1;
+    tm.tm_mday = D;
+    tm.tm_hour = h;
+    tm.tm_min = m;
+    tm.tm_sec = s;
+    time_t t = timegm(&tm);
+    long d = (long)(time(NULL) - t);
+    if (d < 0)
+        d = 0;
+    if (d < 60)
+        snprintf(out, size, "Working now");
+    else if (d < 3600)
+        snprintf(out, size, "Working %ldm", d / 60);
+    else
+        snprintf(out, size, "Working %ldh", d / 3600);
 }
 
 static void draw_round_rect(int x, int y, int w, int h, int r)
@@ -1385,8 +1440,15 @@ static void draw_card(int index, int y)
     fit_text(r->project, 420, pfit, sizeof(pfit));
     DrawTextRect(104, y + 22, 430, 26, pfit, ALIGN_LEFT | VALIGN_TOP);
     char rel[40];
-    rel_time(r->updated, rel, sizeof(rel));
-    DrawTextRect(540, y + 22, 170, 26, rel, ALIGN_RIGHT | VALIGN_TOP);
+    if (r->working) {
+        elapsed_text(r->started, rel, sizeof(rel));
+        draw_icon(IC_CIRCLE_DASHED, 552, y + 23, 20);
+        SetFont(font_small, DGRAY);
+        DrawTextRect(578, y + 22, 140, 26, rel, ALIGN_LEFT | VALIGN_TOP);
+    } else {
+        rel_time(r->updated, rel, sizeof(rel));
+        DrawTextRect(540, y + 22, 170, 26, rel, ALIGN_RIGHT | VALIGN_TOP);
+    }
     SetFont(font_body, BLACK);
     char fit[200];
     fit_text(r->title, 650, fit, sizeof(fit));
@@ -1429,15 +1491,25 @@ static void draw_topbar(void)
     FillArea(0, 0, w, 96, WHITE);
     if (icon)
         StretchBitmap(24, 18, 56, 56, icon, 0);
-    draw_round_rect(100, 26, 360, 50, 10);
+    draw_round_rect(100, 26, 350, 50, 10);
     draw_icon(IC_SEARCH, 112, 38, 26);
     SetFont(font_body, DGRAY);
-    DrawTextRect(148, 26 + (50 - font_body->height) / 2, 300, font_body->height,
-                 "Search for threads", ALIGN_LEFT | VALIGN_TOP);
+    DrawTextRect(148, 26 + (50 - font_body->height) / 2, 290, font_body->height,
+                 filter_project[0] ? filter_label : "Search for threads",
+                 ALIGN_LEFT | VALIGN_TOP);
     draw_icon(IC_FOLDER, 512, 32, 36);
-    draw_icon(IC_PEN, 568, 32, 36);
-    draw_icon(IC_FUNNEL, 624, 32, 36);
-    draw_icon(IC_SETTINGS, 680, 32, 36);
+    draw_icon(IC_PEN, 574, 32, 36);
+    draw_icon(IC_REFRESH, 636, 32, 36);
+    draw_icon(IC_SETTINGS, 698, 32, 36);
+}
+
+static int thread_matches(int i)
+{
+    if (!filter_project[0])
+        return 1;
+    if (strcmp(filter_project, "__none__") == 0)
+        return strcmp(threads[i].project, "No project") == 0;
+    return strcmp(threads[i].project_id, filter_project) == 0;
 }
 
 static int measure_content(void)
@@ -1446,24 +1518,32 @@ static int measure_content(void)
     y += 54;
     if (sec_open[0]) {
         int n = 0;
-        for (int i = 0; i < thread_count && n < 3; i++)
-            if (!threads[i].settled && !threads[i].snoozed)
+        for (int i = 0; i < thread_count; i++)
+            if (thread_matches(i) && threads[i].working)
                 n++;
         y += n * 164;
     }
     y += 54;
     if (sec_open[1]) {
         int n = 0;
-        for (int i = 0; i < thread_count && n < 3; i++)
-            if (!threads[i].settled && threads[i].snoozed)
+        for (int i = 0; i < thread_count; i++)
+            if (thread_matches(i) && !threads[i].working && !threads[i].settled && !threads[i].snoozed)
                 n++;
-        y += n * 60;
+        y += n * 164;
     }
     y += 54;
     if (sec_open[2]) {
         int n = 0;
-        for (int i = 0; i < thread_count && n < 12; i++)
-            if (threads[i].settled)
+        for (int i = 0; i < thread_count; i++)
+            if (thread_matches(i) && !threads[i].working && !threads[i].settled && threads[i].snoozed)
+                n++;
+        y += n * 60;
+    }
+    y += 54;
+    if (sec_open[3]) {
+        int n = 0;
+        for (int i = 0; i < thread_count; i++)
+            if (thread_matches(i) && threads[i].settled)
                 n++;
         y += n * 60;
     }
@@ -1473,9 +1553,13 @@ static int measure_content(void)
 static void draw_threads(void)
 {
     ClearScreen();
-    int done = 0, snoozed = 0, settled = 0;
+    int working = 0, done = 0, snoozed = 0, settled = 0;
     for (int i = 0; i < thread_count; i++) {
-        if (threads[i].settled)
+        if (!thread_matches(i))
+            continue;
+        if (threads[i].working)
+            working++;
+        else if (threads[i].settled)
             settled++;
         else if (threads[i].snoozed)
             snoozed++;
@@ -1483,40 +1567,53 @@ static void draw_threads(void)
             done++;
     }
 
+    card_count = 0;
     int y = 104 - scroll_y;
     sec_y[0] = y;
-    y = draw_section("Done", done, y, sec_open[0]);
+    y = draw_section("Working", working, y, sec_open[0], IC_CIRCLE_DASHED);
     if (sec_open[0]) {
-        int shown = 0;
-        for (int i = 0; i < thread_count && shown < 3; i++) {
-            if (!threads[i].settled && !threads[i].snoozed) {
+        for (int i = 0; i < thread_count; i++) {
+            if (thread_matches(i) && threads[i].working) {
+                card_y[card_count] = y;
+                card_thread[card_count] = i;
+                card_count++;
                 draw_card(i, y);
                 y += 164;
-                shown++;
             }
         }
     }
     sec_y[1] = y;
-    y = draw_section("Snoozed", snoozed, y, sec_open[1]);
+    y = draw_section("Done", done, y, sec_open[1], -1);
     if (sec_open[1]) {
-        int shown = 0;
-        for (int i = 0; i < thread_count && shown < 3; i++) {
-            if (!threads[i].settled && threads[i].snoozed) {
-                draw_compact(i, y, 0);
-                y += 60;
-                shown++;
+        for (int i = 0; i < thread_count; i++) {
+            if (thread_matches(i) && !threads[i].working && !threads[i].settled &&
+                !threads[i].snoozed) {
+                card_y[card_count] = y;
+                card_thread[card_count] = i;
+                card_count++;
+                draw_card(i, y);
+                y += 164;
             }
         }
     }
     sec_y[2] = y;
-    y = draw_section("Settled", settled, y, sec_open[2]);
+    y = draw_section("Snoozed", snoozed, y, sec_open[2], -1);
     if (sec_open[2]) {
-        int shown = 0;
-        for (int i = 0; i < thread_count && shown < 12; i++) {
-            if (threads[i].settled) {
+        for (int i = 0; i < thread_count; i++) {
+            if (thread_matches(i) && !threads[i].working && !threads[i].settled &&
+                threads[i].snoozed) {
+                draw_compact(i, y, 0);
+                y += 60;
+            }
+        }
+    }
+    sec_y[3] = y;
+    y = draw_section("Settled", settled, y, sec_open[3], -1);
+    if (sec_open[3]) {
+        for (int i = 0; i < thread_count; i++) {
+            if (thread_matches(i) && threads[i].settled) {
                 draw_compact(i, y, 1);
                 y += 60;
-                shown++;
             }
         }
     }
@@ -1546,6 +1643,69 @@ static void draw_threads(void)
         FillArea(744, pos, 6, thumb, BLACK);
     }
     FullUpdate();
+}
+
+static void draw_project_row(int y, const char *label, const char *id, int selected)
+{
+    draw_round_rect(24, y, 710, 56, 10);
+    SetFont(font_body, BLACK);
+    char fit[140];
+    fit_text(label, 580, fit, sizeof(fit));
+    DrawTextRect(44, y + 12, 580, 32, fit, ALIGN_LEFT | VALIGN_TOP);
+    if (selected)
+        draw_icon(IC_CHECK, 688, y + 15, 26);
+    if (proj_row_count < 80) {
+        proj_rows[proj_row_count].y = y;
+        copy_text(proj_rows[proj_row_count].id, sizeof(proj_rows[0].id), id);
+        copy_text(proj_rows[proj_row_count].label, sizeof(proj_rows[0].label), label);
+        proj_row_count++;
+    }
+}
+
+static void draw_projects(void)
+{
+    ClearScreen();
+    draw_icon(IC_ARROW_LEFT, 24, 24, 40);
+    SetFont(font_title, BLACK);
+    DrawTextRect(84, 20, 400, 56, "Projects", ALIGN_LEFT | VALIGN_TOP);
+    proj_row_count = 0;
+    int y = 104;
+    draw_project_row(y, "All projects", "", filter_project[0] == 0);
+    y += 66;
+    draw_project_row(y, "No project", "__none__", strcmp(filter_project, "__none__") == 0);
+    y += 66;
+    char seen[80][64];
+    int seen_count = 0;
+    for (int i = 0; i < thread_count && y < 940; i++) {
+        if (strcmp(threads[i].project, "No project") == 0 || !threads[i].project_id[0])
+            continue;
+        int dup = 0;
+        for (int j = 0; j < seen_count; j++)
+            if (strcmp(seen[j], threads[i].project_id) == 0) {
+                dup = 1;
+                break;
+            }
+        if (dup)
+            continue;
+        copy_text(seen[seen_count], sizeof(seen[0]), threads[i].project_id);
+        seen_count++;
+        draw_project_row(y, threads[i].project, threads[i].project_id,
+                         strcmp(filter_project, threads[i].project_id) == 0);
+        y += 66;
+    }
+    FullUpdate();
+}
+
+static void refresh_threads(void)
+{
+    FillArea(0, 96, ScreenWidth(), 44, WHITE);
+    SetFont(font_body, DGRAY);
+    DrawTextRect(30, 102, ScreenWidth() - 60, 30, "Refreshing threads...",
+                 ALIGN_LEFT | VALIGN_TOP);
+    FullUpdate();
+    fetch_threads();
+    app.status = ST_CONNECTED;
+    redraw();
 }
 
 static int connect_now(void)
@@ -1619,6 +1779,8 @@ static const char *status_text(void)
         return "T3 Connect machines";
     case ST_SETTINGS:
         return "Settings";
+    case ST_PROJECTS:
+        return "Projects";
     case ST_ERROR:
         return "Problem";
     }
@@ -1703,6 +1865,10 @@ static void load_icon(void)
 
 static void draw_all(void)
 {
+    if (app.status == ST_PROJECTS) {
+        draw_projects();
+        return;
+    }
     if (app.status == ST_SETTINGS) {
         draw_settings();
         return;
@@ -1876,6 +2042,29 @@ static int inside(int x, int y, int rx, int ry, int rw, int rh)
 static void handle_touch(int x, int y)
 {
     int w = ScreenWidth();
+    if (app.status == ST_PROJECTS) {
+        if (inside(x, y, 24, 16, 70, 64)) {
+            app.status = ST_CONNECTED;
+            redraw();
+            return;
+        }
+        for (int i = 0; i < proj_row_count; i++) {
+            if (inside(x, y, 24, proj_rows[i].y, 710, 56)) {
+                if (proj_rows[i].id[0]) {
+                    copy_text(filter_project, sizeof(filter_project), proj_rows[i].id);
+                    copy_text(filter_label, sizeof(filter_label), proj_rows[i].label);
+                } else {
+                    filter_project[0] = 0;
+                    filter_label[0] = 0;
+                }
+                app.status = ST_CONNECTED;
+                scroll_y = 0;
+                redraw();
+                return;
+            }
+        }
+        return;
+    }
     if (app.status == ST_SETTINGS) {
         if (inside(x, y, 24, 16, 70, 64)) {
             app.status = app.threads_loaded ? ST_CONNECTED
@@ -1912,12 +2101,39 @@ static void handle_touch(int x, int y)
         return;
     }
     if (app.status == ST_CONNECTED && app.threads_loaded) {
-        if (inside(x, y, 680, 32, 36, 36)) {
+        if (inside(x, y, 512, 32, 36, 36)) {
+            app.status = ST_PROJECTS;
+            redraw();
+            return;
+        }
+        if (inside(x, y, 636, 32, 36, 36)) {
+            refresh_threads();
+            return;
+        }
+        if (inside(x, y, 698, 32, 36, 36)) {
             app.status = ST_SETTINGS;
             redraw();
             return;
         }
-        for (int i = 0; i < 3; i++) {
+        if (x >= 738 && content_height > 900) {
+            int track = 860, top = 110;
+            int thumb = track * 900 / content_height;
+            if (thumb < 40)
+                thumb = 40;
+            int span = track - thumb;
+            if (span < 1)
+                span = 1;
+            int rel = y - top;
+            if (rel < 0)
+                rel = 0;
+            if (rel > span)
+                rel = span;
+            int max_scroll = content_height - 900;
+            scroll_y = rel * max_scroll / span;
+            redraw();
+            return;
+        }
+        for (int i = 0; i < 4; i++) {
             if (inside(x, y, 24, sec_y[i], 710, 54)) {
                 sec_open[i] = !sec_open[i];
                 int max_scroll = measure_content() - 900;
@@ -1927,6 +2143,21 @@ static void handle_touch(int x, int y)
                     scroll_y = max_scroll;
                 if (scroll_y < 0)
                     scroll_y = 0;
+                redraw();
+                return;
+            }
+        }
+        for (int k = 0; k < card_count; k++) {
+            if (inside(x, y, 44, card_y[k] + 18, 470, 52)) {
+                thread_row *r = &threads[card_thread[k]];
+                if (strcmp(r->project, "No project") == 0) {
+                    copy_text(filter_project, sizeof(filter_project), "__none__");
+                    copy_text(filter_label, sizeof(filter_label), "No project");
+                } else {
+                    copy_text(filter_project, sizeof(filter_project), r->project_id);
+                    copy_text(filter_label, sizeof(filter_label), r->project);
+                }
+                scroll_y = 0;
                 redraw();
                 return;
             }

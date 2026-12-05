@@ -7,15 +7,21 @@ the reader with a T3 Code server and proves the session works.
 
 When the reader is connected, the main screen shows the thread list:
 
-- A top bar with the T3 icon, a search field, and folder, compose, filter and
+- A top bar with the T3 icon, a search field, and folder, compose, refresh and
   settings icons from Lucide.
-- Three sections: Done, Snoozed and Settled, each with a count.
+- A Working section at the top with a dashed-circle icon, for threads that are
+  running now. Each working card shows the elapsed time.
+- Three more sections: Done, Snoozed and Settled, each with a count.
 - Thread cards with the project badge, project name, time, title, machine name,
   and Snooze and Settle actions.
 - Settled threads appear as compact rows with Un-Settle.
-- Page Down and Page Up scroll the list; a swipe also scrolls.
+- Page Down and Page Up scroll the list; a swipe also scrolls. Click the
+  scrollbar track to jump to that place.
 - Tap a section header to collapse or expand it. The chevron shows the state.
   The scroll position stays when a section opens or closes.
+- Tap the folder to choose a project. Tap a project name on a card to filter by
+  that project. All projects and No project are both choices.
+- Tap the refresh icon to load the thread list again.
 - Cards, badges and the search field have rounded corners.
 
 The icons are embedded in the binary as black PNGs rendered from Lucide
