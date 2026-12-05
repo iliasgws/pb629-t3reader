@@ -201,7 +201,9 @@ thread.archive / thread.unarchive
 thread.delete
 ```
 
-Hold zones start in `touch_hold_start()` on `EVT_POINTERDOWN`. The timer
+A hold anywhere on a thread card or compact row opens the action sheet. The
+Snooze, Settle and project badge areas are not exceptions. Hold zones start in
+`touch_hold_start()` on `EVT_POINTERDOWN`. The timer
 `hold_tick()` draws a ring that fills from the bottom and runs the action at
 1.5 seconds. A move over 20 pixels or an early release cancels. The ring is
 small, so only that area uses `PartialUpdate()`. `hold_fired` stops the release

@@ -3381,16 +3381,7 @@ static int touch_hold_start(int x, int y)
             int ch = card_h[k];
             if (!inside(x, y, 24, cy, 710, ch))
                 continue;
-            if (ch == 150 && inside(x, y, 455, cy + 102, 125, 46)) {
-                start_hold(ACT_SNOOZE_1H, card_thread[k], 710, cy + 80, 16, x, y);
-                return 1;
-            }
-            if (ch == 150 && inside(x, y, 580, cy + 102, 130, 46)) {
-                start_hold(ACT_SETTLE, card_thread[k], 710, cy + 80, 16, x, y);
-                return 1;
-            }
-            if (ch == 150 && inside(x, y, 44, cy + 20, 46, 46))
-                return 0;
+            /* Any hold on the row opens the full action sheet. */
             start_hold(ACT_SHEET, card_thread[k], 710, cy + 80, 16, x, y);
             return 1;
         }

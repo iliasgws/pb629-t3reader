@@ -72,7 +72,8 @@ The app also has its own icon in the reader's app library:
   week) and wake, rename, mark unread, archive and unarchive, and delete with
   confirmation. Every action sends a real server command and refreshes the
   list.
-- The Snooze and Settle buttons on a card use the same hold.
+- A hold anywhere on a card opens the full sheet, including the Snooze,
+  Settle and project badge areas.
 - Show plans (including todo lists), questions and answers, attachment names
   and sizes, errors with Retry, and queued messages.
 - Show the run status and a Stop button near the composer.
