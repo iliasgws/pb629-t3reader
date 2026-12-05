@@ -11,13 +11,16 @@ the reader with a T3 Code server and proves the session works.
 - Exchanges the one-time token for a 30-day access token.
 - Checks `/api/auth/session` and shows **Connected** on success.
 - Saves the server and token in `config.json` on the reader.
+- Signs in to **T3 Connect** with a device code. The screen shows a code and
+  `https://accounts.t3.codes/device`. You approve it on a phone or computer.
+  The app then keeps a Clerk session token.
 
 ## What it does not do yet
 
 - It does not list threads or messages.
 - It does not start agents or send prompts.
-- T3 Connect sign-in is not supported. That sign-in needs a web browser,
-  which this device cannot run. Use a pairing link over the local network.
+- The T3 Connect sign-in stops after the Clerk token. The relay exchange
+  (DPoP key and `relay.t3.codes`) is not built yet.
 
 ## Build
 

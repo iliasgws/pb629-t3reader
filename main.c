@@ -30,6 +30,7 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/types.h>
+#include <time.h>
 #include <unistd.h>
 
 #include <curl/curl.h>
@@ -50,11 +51,18 @@
 #define BOOTSTRAP_TYPE "urn:t3:params:oauth:token-type:environment-bootstrap"
 #define ACCESS_TYPE "urn:ietf:params:oauth:token-type:access_token"
 
+/* Public T3 Connect settings, read from the T3 Code bundle. */
+#define CLERK_DEVICE_URL "https://clerk.t3.codes/oauth/device_authorization"
+#define CLERK_TOKEN_URL "https://clerk.t3.codes/oauth/token"
+#define CLERK_CLIENT_ID "hzxSgY2cH10sDU2r"
+
 typedef enum {
     ST_UNPAIRED = 0,
     ST_READY,
     ST_BUSY,
     ST_CONNECTED,
+    ST_DEVICE,
+    ST_SIGNED_IN,
     ST_ERROR
 } status_t;
 
@@ -62,6 +70,9 @@ typedef struct {
     char base[256];
     char credential[1024];
     char token[1024];
+    char clerk_token[4096];
+    char user_code[32];
+    char verify_uri[128];
     char label[128];
     char version[64];
     char environment_id[64];
@@ -80,7 +91,15 @@ static ifont *font_status;
 static volatile int g_link_ready;
 static char g_link[1600];
 
+/* Device-code sign-in state, written by the poll thread. */
+static volatile int g_device_state; /* 0 idle, 1 signed in, 2 failed */
+static char g_device_token[4096];
+static char g_device_error[256];
+
 static void pairing_done(char *text);
+static void redraw(void);
+static void config_save(void);
+static void set_error(const char *text, int code);
 
 /* ------------------------------------------------------------------ */
 /* Small helpers                                                      */
@@ -430,11 +449,173 @@ static void *setup_server(void *arg)
     return NULL;
 }
 
+/* ------------------------------------------------------------------ */
+/* T3 Connect device-code sign-in                                     */
+/* ------------------------------------------------------------------ */
+
+typedef struct {
+    char device_code[256];
+    int interval;
+    int expires;
+} dev_job;
+
+static void *device_poll(void *arg)
+{
+    dev_job *job = (dev_job *)arg;
+    time_t deadline = time(NULL) + job->expires;
+    int interval = job->interval > 0 ? job->interval : 5;
+    char *out = (char *)malloc(MAX_BODY);
+    if (!out) {
+        copy_text(g_device_error, sizeof(g_device_error), "Out of memory.");
+        g_device_state = 2;
+        free(job);
+        return NULL;
+    }
+
+    while (time(NULL) < deadline && g_device_state == 0) {
+        sleep((unsigned)interval);
+        char body[640];
+        snprintf(body, sizeof(body),
+                 "grant_type=urn%%3Aietf%%3Aparams%%3Aoauth%%3Agrant-type%%3Adevice_code"
+                 "&device_code=%s&client_id=%s",
+                 job->device_code, CLERK_CLIENT_ID);
+        int code = http_post_form(CLERK_TOKEN_URL, body, out);
+        if (code == 200) {
+            jsmntok_t tokens[MAX_TOKENS];
+            int count = json_parse(out, tokens);
+            if (count > 0)
+                json_string(out, tokens, count, "access_token", g_device_token,
+                            sizeof(g_device_token));
+            if (!g_device_token[0] && count > 0)
+                json_string(out, tokens, count, "token", g_device_token,
+                            sizeof(g_device_token));
+            if (g_device_token[0]) {
+                g_device_state = 1;
+                break;
+            }
+        } else {
+            jsmntok_t tokens[MAX_TOKENS];
+            int count = json_parse(out, tokens);
+            char err[64] = "";
+            if (count > 0)
+                json_string(out, tokens, count, "error", err, sizeof(err));
+            if (strcmp(err, "authorization_pending") == 0)
+                continue;
+            if (strcmp(err, "slow_down") == 0) {
+                interval += 5;
+                continue;
+            }
+            if (strcmp(err, "access_denied") == 0) {
+                copy_text(g_device_error, sizeof(g_device_error),
+                          "The sign-in was denied.");
+                g_device_state = 2;
+                break;
+            }
+            if (strcmp(err, "expired_token") == 0)
+                break;
+            if (code < 0) {
+                snprintf(g_device_error, sizeof(g_device_error),
+                         "Network error %d while waiting.", -code);
+                g_device_state = 2;
+                break;
+            }
+        }
+    }
+    free(out);
+    free(job);
+    if (g_device_state == 0) {
+        copy_text(g_device_error, sizeof(g_device_error),
+                  "The sign-in code expired. Try again.");
+        g_device_state = 2;
+    }
+    return NULL;
+}
+
+static void start_device_login(void)
+{
+    char body[256];
+    snprintf(body, sizeof(body), "client_id=%s", CLERK_CLIENT_ID);
+    char *out = (char *)malloc(MAX_BODY);
+    if (!out)
+        return;
+    app.status = ST_BUSY;
+    copy_text(app.message, sizeof(app.message), "Asking T3 Connect for a code...");
+    redraw();
+
+    int code = http_post_form(CLERK_DEVICE_URL, body, out);
+    if (code != 200) {
+        set_error("Could not reach T3 Connect.", code);
+        free(out);
+        redraw();
+        return;
+    }
+    jsmntok_t tokens[MAX_TOKENS];
+    int count = json_parse(out, tokens);
+    if (count < 1) {
+        set_error("T3 Connect returned bad JSON.", code);
+        free(out);
+        redraw();
+        return;
+    }
+    dev_job *job = (dev_job *)calloc(1, sizeof(dev_job));
+    if (!job) {
+        free(out);
+        return;
+    }
+    json_string(out, tokens, count, "device_code", job->device_code,
+                sizeof(job->device_code));
+    json_string(out, tokens, count, "user_code", app.user_code, sizeof(app.user_code));
+    json_string(out, tokens, count, "verification_uri", app.verify_uri,
+                sizeof(app.verify_uri));
+    job->expires = json_int(out, tokens, count, "expires_in", 600);
+    job->interval = json_int(out, tokens, count, "interval", 5);
+    free(out);
+
+    if (!job->device_code[0]) {
+        free(job);
+        set_error("T3 Connect did not send a device code.", code);
+        redraw();
+        return;
+    }
+    app.status = ST_DEVICE;
+    copy_text(app.message, sizeof(app.message),
+              "Open the address on your phone, enter the code, and approve.");
+    redraw();
+    g_device_state = 0;
+    pthread_t th;
+    if (pthread_create(&th, NULL, device_poll, job) != 0) {
+        free(job);
+        set_error("Could not start the sign-in wait.", 0);
+        redraw();
+        return;
+    }
+    pthread_detach(th);
+}
+
 /* The timer runs on the UI thread, so drawing stays safe. */
 static void poll_link(void)
 {
-    /* Re-arm: a weak timer fires once, and the link can arrive at any time. */
+    /* Re-arm: a weak timer fires once, and a link can arrive at any time. */
     SetWeakTimer("pairpoll", poll_link, 300);
+
+    if (g_device_state == 1) {
+        copy_text(app.clerk_token, sizeof(app.clerk_token), g_device_token);
+        g_device_state = 0;
+        app.status = ST_SIGNED_IN;
+        copy_text(app.message, sizeof(app.message),
+                  "Signed in to T3 Connect. The relay step comes next.");
+        config_save();
+        redraw();
+        return;
+    }
+    if (g_device_state == 2) {
+        g_device_state = 0;
+        app.status = ST_ERROR;
+        copy_text(app.message, sizeof(app.message), g_device_error);
+        redraw();
+        return;
+    }
+
     if (!g_link_ready)
         return;
     char link[1600];
@@ -472,6 +653,8 @@ static void config_load(void)
     json_string(js, tokens, count, "base", app.base, sizeof(app.base));
     json_string(js, tokens, count, "credential", app.credential, sizeof(app.credential));
     json_string(js, tokens, count, "token", app.token, sizeof(app.token));
+    json_string(js, tokens, count, "clerk_token", app.clerk_token,
+                sizeof(app.clerk_token));
     json_string(js, tokens, count, "label", app.label, sizeof(app.label));
     json_string(js, tokens, count, "version", app.version, sizeof(app.version));
     json_string(js, tokens, count, "environment_id", app.environment_id,
@@ -481,6 +664,10 @@ static void config_load(void)
         app.status = ST_READY;
         copy_text(app.message, sizeof(app.message),
                   "Saved server. Tap Test connection to check it.");
+    } else if (app.clerk_token[0]) {
+        app.status = ST_SIGNED_IN;
+        copy_text(app.message, sizeof(app.message),
+                  "Signed in to T3 Connect. The relay step comes next.");
     }
 }
 
@@ -508,10 +695,11 @@ static void config_save(void)
     FILE *f = fopen(tmp, "wb");
     if (!f)
         return;
-    char base[600], cred[2100], token[2100], label[300], version[160], env[160];
+    char base[600], cred[2100], token[2100], clerk[8300], label[300], version[160], env[160];
     json_escape(app.base, base, sizeof(base));
     json_escape(app.credential, cred, sizeof(cred));
     json_escape(app.token, token, sizeof(token));
+    json_escape(app.clerk_token, clerk, sizeof(clerk));
     json_escape(app.label, label, sizeof(label));
     json_escape(app.version, version, sizeof(version));
     json_escape(app.environment_id, env, sizeof(env));
@@ -520,12 +708,13 @@ static void config_save(void)
             "  \"base\": \"%s\",\n"
             "  \"credential\": \"%s\",\n"
             "  \"token\": \"%s\",\n"
+            "  \"clerk_token\": \"%s\",\n"
             "  \"label\": \"%s\",\n"
             "  \"version\": \"%s\",\n"
             "  \"environment_id\": \"%s\",\n"
             "  \"expires_in\": %d\n"
             "}\n",
-            base, cred, token, label, version, env, app.expires_in);
+            base, cred, token, clerk, label, version, env, app.expires_in);
     fclose(f);
     rename(tmp, CONFIG);
 }
@@ -728,6 +917,10 @@ static const char *status_text(void)
         return "Connecting";
     case ST_CONNECTED:
         return "Connected";
+    case ST_DEVICE:
+        return "T3 Connect sign-in";
+    case ST_SIGNED_IN:
+        return "Signed in";
     case ST_ERROR:
         return "Problem";
     }
@@ -761,59 +954,81 @@ static void draw_all(void)
     snprintf(status, sizeof(status), "%s", app.message);
     DrawTextRect(30, 204, w - 60, 92, status, ALIGN_LEFT | VALIGN_TOP);
 
-    /* Setup page address. Only useful before the first successful pair. */
-    if (app.status == ST_UNPAIRED || app.status == ST_READY) {
-        char ip[64];
-        char setup[192];
-        local_ip(ip, sizeof(ip));
-        if (ip[0])
-            snprintf(setup, sizeof(setup), "Open on your phone: http://%s:%d", ip, SETUP_PORT);
-        else
-            snprintf(setup, sizeof(setup), "Connect Wi-Fi to see the setup address.");
-        SetFont(font_body, BLACK);
-        DrawTextRect(30, 300, w - 60, 30, setup, ALIGN_LEFT | VALIGN_TOP);
+    if (app.status == ST_DEVICE) {
+        /* Device-code sign-in screen. */
         SetFont(font_small, DGRAY);
-        DrawTextRect(30, 334, w - 60, 24,
-                     "Then paste the pairing link there. No typing on this screen.",
+        DrawTextRect(30, 300, w - 60, 24, "Open this address on your phone:",
                      ALIGN_LEFT | VALIGN_TOP);
-    }
-
-    /* Details */
-    int y = 380;
-    SetFont(font_small, DGRAY);
-    DrawTextRect(30, y, 150, 26, "Server", ALIGN_LEFT | VALIGN_TOP);
-    DrawTextRect(30, y + 28, 150, 26, "Device", ALIGN_LEFT | VALIGN_TOP);
-    DrawTextRect(30, y + 56, 150, 26, "Version", ALIGN_LEFT | VALIGN_TOP);
-    DrawTextRect(30, y + 84, 150, 26, "Token", ALIGN_LEFT | VALIGN_TOP);
-
-    SetFont(font_body, BLACK);
-    DrawTextRect(190, y, w - 220, 26, app.base[0] ? app.base : "not set",
-                 ALIGN_LEFT | VALIGN_TOP);
-    DrawTextRect(190, y + 28, w - 220, 26, app.label[0] ? app.label : "unknown",
-                 ALIGN_LEFT | VALIGN_TOP);
-    DrawTextRect(190, y + 56, w - 220, 26, app.version[0] ? app.version : "unknown",
-                 ALIGN_LEFT | VALIGN_TOP);
-    char tok[64];
-    if (app.token[0]) {
-        size_t n = strlen(app.token);
-        snprintf(tok, sizeof(tok), "saved (%u characters)", (unsigned)n);
+        SetFont(font_body, BLACK);
+        DrawTextRect(30, 330, w - 60, 30,
+                     app.verify_uri[0] ? app.verify_uri : "https://accounts.t3.codes/device",
+                     ALIGN_LEFT | VALIGN_TOP);
+        SetFont(font_small, DGRAY);
+        DrawTextRect(30, 380, w - 60, 24, "Then enter this code:", ALIGN_LEFT | VALIGN_TOP);
+        SetFont(font_status, BLACK);
+        DrawTextRect(30, 410, w - 60, 70, app.user_code[0] ? app.user_code : "----",
+                     ALIGN_LEFT | VALIGN_TOP);
+        SetFont(font_small, DGRAY);
+        DrawTextRect(30, 492, w - 60, 24, "Waiting for your approval...",
+                     ALIGN_LEFT | VALIGN_TOP);
     } else {
-        snprintf(tok, sizeof(tok), "none");
-    }
-    DrawTextRect(190, y + 84, w - 220, 26, tok, ALIGN_LEFT | VALIGN_TOP);
+        /* Setup page address. Only useful before the first successful pair. */
+        if (app.status == ST_UNPAIRED || app.status == ST_READY || app.status == ST_SIGNED_IN) {
+            char ip[64];
+            char setup[192];
+            local_ip(ip, sizeof(ip));
+            if (ip[0])
+                snprintf(setup, sizeof(setup), "Open on your phone: http://%s:%d", ip, SETUP_PORT);
+            else
+                snprintf(setup, sizeof(setup), "Connect Wi-Fi to see the setup address.");
+            SetFont(font_body, BLACK);
+            DrawTextRect(30, 300, w - 60, 30, setup, ALIGN_LEFT | VALIGN_TOP);
+            SetFont(font_small, DGRAY);
+            DrawTextRect(30, 334, w - 60, 24,
+                         "Then paste the pairing link there. No typing on this screen.",
+                         ALIGN_LEFT | VALIGN_TOP);
+        }
 
-    DrawLine(30, 500, w - 30, 500, BLACK);
+        /* Details */
+        int y = 380;
+        SetFont(font_small, DGRAY);
+        DrawTextRect(30, y, 150, 26, "Server", ALIGN_LEFT | VALIGN_TOP);
+        DrawTextRect(30, y + 28, 150, 26, "Device", ALIGN_LEFT | VALIGN_TOP);
+        DrawTextRect(30, y + 56, 150, 26, "Version", ALIGN_LEFT | VALIGN_TOP);
+        DrawTextRect(30, y + 84, 150, 26, "T3 Connect", ALIGN_LEFT | VALIGN_TOP);
+
+        SetFont(font_body, BLACK);
+        DrawTextRect(190, y, w - 220, 26, app.base[0] ? app.base : "not set",
+                     ALIGN_LEFT | VALIGN_TOP);
+        DrawTextRect(190, y + 28, w - 220, 26, app.label[0] ? app.label : "unknown",
+                     ALIGN_LEFT | VALIGN_TOP);
+        DrawTextRect(190, y + 56, w - 220, 26, app.version[0] ? app.version : "unknown",
+                     ALIGN_LEFT | VALIGN_TOP);
+        char tok[64];
+        if (app.clerk_token[0]) {
+            snprintf(tok, sizeof(tok), "signed in");
+        } else if (app.token[0]) {
+            snprintf(tok, sizeof(tok), "server token saved");
+        } else {
+            snprintf(tok, sizeof(tok), "not signed in");
+        }
+        DrawTextRect(190, y + 84, w - 220, 26, tok, ALIGN_LEFT | VALIGN_TOP);
+
+        DrawLine(30, 500, w - 30, 500, BLACK);
+    }
 
     /* Buttons */
-    draw_button(30, 840, 330, 74, "Pair with link");
-    draw_button(398, 840, 330, 74, "Test connection");
+    draw_button(30, 776, w - 60, 64,
+                app.status == ST_DEVICE ? "Start a new code" : "T3 Connect sign-in");
+    draw_button(30, 858, 330, 64, "Pair with link");
+    draw_button(398, 858, 330, 64, "Test connection");
 
     /* Footer */
     SetFont(font_small, DGRAY);
-    DrawTextRect(30, 940, w - 60, 26,
+    DrawTextRect(30, 936, w - 60, 26,
                  "Pair: run `t3 pair`, then paste the link into the phone page above.",
                  ALIGN_LEFT | VALIGN_TOP);
-    DrawTextRect(30, 972, w - 60, 26, "Home = exit", ALIGN_LEFT | VALIGN_TOP);
+    DrawTextRect(30, 966, w - 60, 26, "Home = exit", ALIGN_LEFT | VALIGN_TOP);
 
     FullUpdate();
 }
@@ -867,12 +1082,19 @@ static int inside(int x, int y, int rx, int ry, int rw, int rh)
 
 static void handle_touch(int x, int y)
 {
-    if (inside(x, y, 30, 840, 330, 74)) {
+    int w = ScreenWidth();
+    if (inside(x, y, 30, 776, w - 60, 64)) {
+        if (app.status == ST_BUSY)
+            return;
+        start_device_login();
+        return;
+    }
+    if (inside(x, y, 30, 858, 330, 64)) {
         open_pair_keyboard();
         return;
     }
-    if (inside(x, y, 398, 840, 330, 74)) {
-        if (app.status == ST_BUSY)
+    if (inside(x, y, 398, 858, 330, 64)) {
+        if (app.status == ST_BUSY || app.status == ST_DEVICE)
             return;
         redraw();
         connect_now();
