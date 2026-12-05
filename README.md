@@ -40,8 +40,8 @@ change recipes, invariants and the validation loop. The documentation index is
 | ![Image zoom](docs/screenshots/image-zoom.png) | ![Refresh setting](docs/screenshots/refresh-setting.png) |
 | **Subagents** | **Subagent thread** |
 | ![Subagents](docs/screenshots/subagents.png) | ![Subagent thread](docs/screenshots/subagent-thread.png) |
-| **Waiting on a command** | **Settings with auto refresh** |
-| ![Waiting](docs/screenshots/shell-waiting.png) | ![Settings](docs/screenshots/settings-refresh.png) |
+| **Waiting on a command** | **Custom refresh delay** |
+| ![Waiting](docs/screenshots/shell-waiting.png) | ![Custom refresh](docs/screenshots/refresh-custom.png) |
 
 | Working section | Project picker |
 |---|---|
