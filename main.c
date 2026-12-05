@@ -139,7 +139,7 @@ static int proj_row_count;
 enum {
     IC_SEARCH, IC_FOLDER, IC_PEN, IC_FUNNEL, IC_SETTINGS, IC_MONITOR,
     IC_ALARM, IC_CHECK, IC_CHEV_D, IC_CHEV_R, IC_UNDO, IC_ARROW_LEFT,
-    IC_REFRESH, IC_CIRCLE_DASHED, IC_COUNT
+    IC_REFRESH, IC_CIRCLE_DASHED, IC_FOLDER_OPEN, IC_COUNT
 };
 static ibitmap *icon_bmps[IC_COUNT];
 
@@ -1497,7 +1497,7 @@ static void draw_topbar(void)
     DrawTextRect(148, 26 + (50 - font_body->height) / 2, 290, font_body->height,
                  filter_project[0] ? filter_label : "Search for threads",
                  ALIGN_LEFT | VALIGN_TOP);
-    draw_icon(IC_FOLDER, 512, 32, 36);
+    draw_icon(filter_project[0] ? IC_FOLDER_OPEN : IC_FOLDER, 512, 32, 36);
     draw_icon(IC_PEN, 574, 32, 36);
     draw_icon(IC_REFRESH, 636, 32, 36);
     draw_icon(IC_SETTINGS, 698, 32, 36);
