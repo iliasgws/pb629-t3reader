@@ -1,0 +1,941 @@
+/*
+ * T3 Code reader - a native InkView client for the PocketBook Verse (PB629).
+ *
+ * Step one: pairing and authentication.
+ *
+ * The app reads a T3 Code pairing link, exchanges the one-time credential for
+ * an access token, and checks the session against the server. The exchange
+ * follows the T3 Code client protocol:
+ *
+ *   POST <base>/oauth/token
+ *     grant_type=urn:ietf:params:oauth:grant-type:token-exchange
+ *     subject_token=<credential>
+ *     subject_token_type=urn:t3:params:oauth:token-type:environment-bootstrap
+ *     requested_token_type=urn:ietf:params:oauth:token-type:access_token
+ *
+ *   GET <base>/api/auth/session
+ *     Authorization: Bearer <access_token>
+ *
+ * This uses plain bearer auth over the local network. T3 Connect sign-in needs
+ * a browser-based Clerk session, which this device cannot run.
+ */
+
+#include <arpa/inet.h>
+#include <ifaddrs.h>
+#include <netinet/in.h>
+#include <pthread.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/types.h>
+#include <unistd.h>
+
+#include <curl/curl.h>
+
+#include "inkview.h"
+#include "jsmn.h"
+
+#define APP_NAME "t3reader"
+#define APP_DIR "/mnt/ext1/applications/" APP_NAME
+#define CONFIG APP_DIR "/config.json"
+#define CA_BUNDLE "/etc/ssl/certs/ca-certificates.crt"
+#define SETUP_PORT 8099
+
+#define MAX_BODY 32768
+#define MAX_TOKENS 1024
+
+#define GRANT_TYPE "urn:ietf:params:oauth:grant-type:token-exchange"
+#define BOOTSTRAP_TYPE "urn:t3:params:oauth:token-type:environment-bootstrap"
+#define ACCESS_TYPE "urn:ietf:params:oauth:token-type:access_token"
+
+typedef enum {
+    ST_UNPAIRED = 0,
+    ST_READY,
+    ST_BUSY,
+    ST_CONNECTED,
+    ST_ERROR
+} status_t;
+
+typedef struct {
+    char base[256];
+    char credential[1024];
+    char token[1024];
+    char label[128];
+    char version[64];
+    char environment_id[64];
+    int expires_in;
+    status_t status;
+    char message[768];
+} app_t;
+
+static app_t app;
+static ifont *font_title;
+static ifont *font_body;
+static ifont *font_small;
+static ifont *font_status;
+
+/* The setup page runs on a background thread and hands one link to the UI. */
+static volatile int g_link_ready;
+static char g_link[1600];
+
+static void pairing_done(char *text);
+
+/* ------------------------------------------------------------------ */
+/* Small helpers                                                      */
+/* ------------------------------------------------------------------ */
+
+static void copy_text(char *dst, size_t size, const char *src)
+{
+    if (!size)
+        return;
+    snprintf(dst, size, "%s", src ? src : "");
+}
+
+static size_t curl_write(char *ptr, size_t size, size_t nmemb, void *userdata)
+{
+    char *buf = (char *)userdata;
+    size_t used = strlen(buf);
+    size_t room = MAX_BODY - used - 1;
+    size_t n = size * nmemb;
+    if (n > room)
+        n = room;
+    memcpy(buf + used, ptr, n);
+    buf[used + n] = 0;
+    return size * nmemb;
+}
+
+static int url_encode(const char *in, char *out, size_t size)
+{
+    static const char hex[] = "0123456789ABCDEF";
+    size_t o = 0;
+    for (const unsigned char *p = (const unsigned char *)in; *p; p++) {
+        int safe = (*p >= 'A' && *p <= 'Z') || (*p >= 'a' && *p <= 'z') ||
+                   (*p >= '0' && *p <= '9') || *p == '-' || *p == '.' ||
+                   *p == '_' || *p == '~';
+        if (safe) {
+            if (o + 1 >= size)
+                return 0;
+            out[o++] = (char)*p;
+        } else {
+            if (o + 3 >= size)
+                return 0;
+            out[o++] = '%';
+            out[o++] = hex[*p >> 4];
+            out[o++] = hex[*p & 15];
+        }
+    }
+    out[o] = 0;
+    return 1;
+}
+
+static void decode_percent(char *s)
+{
+    char *in = s;
+    char *out = s;
+    while (*in) {
+        if (in[0] == '%' && in[1] && in[2]) {
+            char hi = in[1], lo = in[2];
+            int hv = hi >= 'a' ? hi - 'a' + 10 : hi >= 'A' ? hi - 'A' + 10 : hi - '0';
+            int lv = lo >= 'a' ? lo - 'a' + 10 : lo >= 'A' ? lo - 'A' + 10 : lo - '0';
+            *out++ = (char)(hv * 16 + lv);
+            in += 3;
+        } else if (*in == '+') {
+            *out++ = ' ';
+            in++;
+        } else {
+            *out++ = *in++;
+        }
+    }
+    *out = 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* JSON helpers (jsmn)                                                */
+/* ------------------------------------------------------------------ */
+
+static int token_eq(const char *js, jsmntok_t *tok, const char *text)
+{
+    int len = tok->end - tok->start;
+    return tok->type == JSMN_STRING && (int)strlen(text) == len &&
+           strncmp(js + tok->start, text, len) == 0;
+}
+
+static jsmntok_t *find_key(const char *js, jsmntok_t *tokens, int count,
+                           const char *key)
+{
+    for (int i = 0; i < count - 1; i++) {
+        if (tokens[i].type == JSMN_STRING && token_eq(js, &tokens[i], key))
+            return &tokens[i + 1];
+    }
+    return NULL;
+}
+
+static void json_string(const char *js, jsmntok_t *tokens, int count,
+                        const char *key, char *out, size_t size)
+{
+    jsmntok_t *tok = find_key(js, tokens, count, key);
+    if (!tok || tok->type != JSMN_STRING) {
+        copy_text(out, size, "");
+        return;
+    }
+    int len = tok->end - tok->start;
+    if (len > (int)size - 1)
+        len = (int)size - 1;
+    memcpy(out, js + tok->start, len);
+    out[len] = 0;
+}
+
+static int json_int(const char *js, jsmntok_t *tokens, int count,
+                    const char *key, int fallback)
+{
+    jsmntok_t *tok = find_key(js, tokens, count, key);
+    if (!tok)
+        return fallback;
+    char buf[32];
+    int len = tok->end - tok->start;
+    if (len > (int)sizeof(buf) - 1)
+        len = (int)sizeof(buf) - 1;
+    memcpy(buf, js + tok->start, len);
+    buf[len] = 0;
+    return atoi(buf);
+}
+
+static int json_parse(char *body, jsmntok_t *tokens)
+{
+    jsmn_parser parser;
+    jsmn_init(&parser);
+    return jsmn_parse(&parser, body, strlen(body), tokens, MAX_TOKENS);
+}
+
+/* ------------------------------------------------------------------ */
+/* HTTP                                                               */
+/* ------------------------------------------------------------------ */
+
+/* Returns the HTTP status code, or a negative libcurl error. */
+static int http_post_form(const char *url, const char *body, char *out)
+{
+    CURL *curl = curl_easy_init();
+    if (!curl)
+        return -1;
+    out[0] = 0;
+    struct curl_slist *headers = NULL;
+    headers = curl_slist_append(headers, "Content-Type: application/x-www-form-urlencoded");
+    headers = curl_slist_append(headers, "Accept: application/json");
+
+    curl_easy_setopt(curl, CURLOPT_URL, url);
+    curl_easy_setopt(curl, CURLOPT_POST, 1L);
+    curl_easy_setopt(curl, CURLOPT_POSTFIELDS, body);
+    curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
+    curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 8L);
+    curl_easy_setopt(curl, CURLOPT_TIMEOUT, 20L);
+    curl_easy_setopt(curl, CURLOPT_USERAGENT, "t3reader-pb629/0.1");
+    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, curl_write);
+    curl_easy_setopt(curl, CURLOPT_WRITEDATA, out);
+    curl_easy_setopt(curl, CURLOPT_CAINFO, CA_BUNDLE);
+    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 1L);
+    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 2L);
+
+    CURLcode rc = curl_easy_perform(curl);
+    long code = 0;
+    curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &code);
+    curl_slist_free_all(headers);
+    curl_easy_cleanup(curl);
+    return rc == CURLE_OK ? (int)code : -(int)rc;
+}
+
+static int http_get(const char *url, const char *bearer, char *out)
+{
+    CURL *curl = curl_easy_init();
+    if (!curl)
+        return -1;
+    out[0] = 0;
+    struct curl_slist *headers = NULL;
+    headers = curl_slist_append(headers, "Accept: application/json");
+    if (bearer && bearer[0]) {
+        char line[1200];
+        snprintf(line, sizeof(line), "Authorization: Bearer %s", bearer);
+        headers = curl_slist_append(headers, line);
+    }
+
+    curl_easy_setopt(curl, CURLOPT_URL, url);
+    curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
+    curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 8L);
+    curl_easy_setopt(curl, CURLOPT_TIMEOUT, 20L);
+    curl_easy_setopt(curl, CURLOPT_USERAGENT, "t3reader-pb629/0.1");
+    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, curl_write);
+    curl_easy_setopt(curl, CURLOPT_WRITEDATA, out);
+    curl_easy_setopt(curl, CURLOPT_CAINFO, CA_BUNDLE);
+    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 1L);
+    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 2L);
+
+    CURLcode rc = curl_easy_perform(curl);
+    long code = 0;
+    curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &code);
+    curl_slist_free_all(headers);
+    curl_easy_cleanup(curl);
+    return rc == CURLE_OK ? (int)code : -(int)rc;
+}
+
+/* ------------------------------------------------------------------ */
+/* Setup page (open it on a phone or computer)                        */
+/* ------------------------------------------------------------------ */
+
+static void local_ip(char *out, size_t size)
+{
+    out[0] = 0;
+    struct ifaddrs *list = NULL;
+    if (getifaddrs(&list) != 0)
+        return;
+    for (struct ifaddrs *ifa = list; ifa; ifa = ifa->ifa_next) {
+        if (!ifa->ifa_addr || ifa->ifa_addr->sa_family != AF_INET)
+            continue;
+        const char *name = ifa->ifa_name;
+        if (!name || strcmp(name, "lo") == 0)
+            continue;
+        struct sockaddr_in *sin = (struct sockaddr_in *)ifa->ifa_addr;
+        char buf[64];
+        inet_ntop(AF_INET, &sin->sin_addr, buf, sizeof(buf));
+        if (!buf[0] || strcmp(buf, "127.0.0.1") == 0)
+            continue;
+        if (strncmp(name, "wlan", 4) == 0 || strncmp(name, "eth", 3) == 0) {
+            copy_text(out, size, buf);
+            freeifaddrs(list);
+            return;
+        }
+        if (!out[0])
+            copy_text(out, size, buf);
+    }
+    freeifaddrs(list);
+}
+
+static int send_all(int fd, const char *data, size_t len)
+{
+    while (len) {
+        ssize_t n = send(fd, data, len, MSG_NOSIGNAL);
+        if (n <= 0)
+            return 0;
+        data += n;
+        len -= (size_t)n;
+    }
+    return 1;
+}
+
+static void respond(int fd, int code, const char *reason, const char *body)
+{
+    char hdr[512];
+    int n = snprintf(hdr, sizeof(hdr),
+                     "HTTP/1.1 %d %s\r\n"
+                     "Content-Type: text/html; charset=utf-8\r\n"
+                     "Content-Length: %u\r\nConnection: close\r\n\r\n",
+                     code, reason, (unsigned)strlen(body));
+    send_all(fd, hdr, (size_t)n);
+    send_all(fd, body, strlen(body));
+}
+
+static const char PAGE_FORM[] =
+    "<!doctype html><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
+    "<title>Pair PocketBook</title>"
+    "<style>body{font-family:sans-serif;max-width:40rem;margin:2rem auto;padding:0 1rem}"
+    "input{width:100%;padding:.7rem;font-size:1rem;box-sizing:border-box}"
+    "button{margin-top:1rem;padding:.8rem 1.2rem;font-size:1.1rem}</style>"
+    "<h1>Pair the PocketBook</h1>"
+    "<p>Paste the pairing link from <code>t3 pair</code> here. It looks like "
+    "<code>http://192.168.1.20:3773/pair#token=...</code>.</p>"
+    "<form method=\"post\" action=\"/pair\">"
+    "<input name=\"url\" type=\"text\" autofocus required>"
+    "<button>Pair this reader</button></form>";
+
+static void handle_client(int fd)
+{
+    static char req[8192];
+    size_t used = 0;
+    char *end = NULL;
+    size_t content_len = 0;
+
+    while (used < sizeof(req) - 1) {
+        ssize_t n = recv(fd, req + used, sizeof(req) - 1 - used, 0);
+        if (n <= 0)
+            break;
+        used += (size_t)n;
+        req[used] = 0;
+        if (!end)
+            end = strstr(req, "\r\n\r\n");
+        if (end) {
+            char *cl = strstr(req, "Content-Length:");
+            content_len = cl ? (size_t)atoi(cl + 15) : 0;
+            size_t need = (size_t)(end - req) + 4 + content_len;
+            if (used >= need)
+                break;
+        }
+    }
+    req[used] = 0;
+    if (!end)
+        end = strstr(req, "\r\n\r\n");
+
+    if (strncmp(req, "GET /", 5) == 0) {
+        respond(fd, 200, "OK", PAGE_FORM);
+        return;
+    }
+    if (strncmp(req, "POST /pair", 10) == 0 && end) {
+        char *body = end + 4;
+        char *f = strstr(body, "url=");
+        if (f) {
+            f += 4;
+            char *amp = strchr(f, '&');
+            if (amp)
+                *amp = 0;
+            decode_percent(f);
+            if (f[0]) {
+                copy_text(g_link, sizeof(g_link), f);
+                g_link_ready = 1;
+                respond(fd, 200, "OK",
+                        "<!doctype html><meta name=viewport content=\"width=device-width\">"
+                        "<p style=\"font-family:sans-serif;font-size:1.2rem\">"
+                        "Sent. Look at the PocketBook screen.</p>");
+                return;
+            }
+        }
+        respond(fd, 400, "Bad Request", "<p>No link received.</p>");
+        return;
+    }
+    respond(fd, 404, "Not Found", "<p>Not found.</p>");
+}
+
+static void *setup_server(void *arg)
+{
+    (void)arg;
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0)
+        return NULL;
+    int one = 1;
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_ANY);
+    addr.sin_port = htons(SETUP_PORT);
+    if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0 || listen(fd, 8) != 0) {
+        close(fd);
+        return NULL;
+    }
+    for (;;) {
+        int client = accept(fd, NULL, NULL);
+        if (client < 0)
+            continue;
+        handle_client(client);
+        close(client);
+    }
+    return NULL;
+}
+
+/* The timer runs on the UI thread, so drawing stays safe. */
+static void poll_link(void)
+{
+    /* Re-arm: a weak timer fires once, and the link can arrive at any time. */
+    SetWeakTimer("pairpoll", poll_link, 300);
+    if (!g_link_ready)
+        return;
+    char link[1600];
+    copy_text(link, sizeof(link), g_link);
+    g_link_ready = 0;
+    pairing_done(link);
+}
+
+/* ------------------------------------------------------------------ */
+/* Config                                                             */
+/* ------------------------------------------------------------------ */
+
+static void config_defaults(void)
+{
+    memset(&app, 0, sizeof(app));
+    app.status = ST_UNPAIRED;
+    copy_text(app.message, sizeof(app.message),
+              "No server yet. Start T3 Code on your computer, run `t3 pair`, then copy the link here.");
+}
+
+static void config_load(void)
+{
+    config_defaults();
+    FILE *f = fopen(CONFIG, "rb");
+    if (!f)
+        return;
+    static char js[MAX_BODY];
+    size_t n = fread(js, 1, sizeof(js) - 1, f);
+    fclose(f);
+    js[n] = 0;
+    jsmntok_t tokens[MAX_TOKENS];
+    int count = json_parse(js, tokens);
+    if (count < 1)
+        return;
+    json_string(js, tokens, count, "base", app.base, sizeof(app.base));
+    json_string(js, tokens, count, "credential", app.credential, sizeof(app.credential));
+    json_string(js, tokens, count, "token", app.token, sizeof(app.token));
+    json_string(js, tokens, count, "label", app.label, sizeof(app.label));
+    json_string(js, tokens, count, "version", app.version, sizeof(app.version));
+    json_string(js, tokens, count, "environment_id", app.environment_id,
+                sizeof(app.environment_id));
+    app.expires_in = json_int(js, tokens, count, "expires_in", 0);
+    if (app.base[0] && app.token[0]) {
+        app.status = ST_READY;
+        copy_text(app.message, sizeof(app.message),
+                  "Saved server. Tap Test connection to check it.");
+    }
+}
+
+static void json_escape(const char *in, char *out, size_t size)
+{
+    size_t o = 0;
+    for (const char *p = in; *p && o + 2 < size; p++) {
+        if (*p == '"' || *p == '\\') {
+            out[o++] = '\\';
+            out[o++] = *p;
+        } else if ((unsigned char)*p < 0x20) {
+            o += (size_t)snprintf(out + o, size - o, "\\u%04x", (unsigned char)*p);
+        } else {
+            out[o++] = *p;
+        }
+    }
+    out[o] = 0;
+}
+
+static void config_save(void)
+{
+    mkdir(APP_DIR, 0777);
+    char tmp[160];
+    snprintf(tmp, sizeof(tmp), "%s.tmp", CONFIG);
+    FILE *f = fopen(tmp, "wb");
+    if (!f)
+        return;
+    char base[600], cred[2100], token[2100], label[300], version[160], env[160];
+    json_escape(app.base, base, sizeof(base));
+    json_escape(app.credential, cred, sizeof(cred));
+    json_escape(app.token, token, sizeof(token));
+    json_escape(app.label, label, sizeof(label));
+    json_escape(app.version, version, sizeof(version));
+    json_escape(app.environment_id, env, sizeof(env));
+    fprintf(f,
+            "{\n"
+            "  \"base\": \"%s\",\n"
+            "  \"credential\": \"%s\",\n"
+            "  \"token\": \"%s\",\n"
+            "  \"label\": \"%s\",\n"
+            "  \"version\": \"%s\",\n"
+            "  \"environment_id\": \"%s\",\n"
+            "  \"expires_in\": %d\n"
+            "}\n",
+            base, cred, token, label, version, env, app.expires_in);
+    fclose(f);
+    rename(tmp, CONFIG);
+}
+
+/* ------------------------------------------------------------------ */
+/* Pairing link                                                       */
+/* ------------------------------------------------------------------ */
+
+/*
+ * Accepts:
+ *   http://192.168.1.20:3773/pair#token=ABC
+ *   http://192.168.1.20:3773/pair?token=ABC
+ *   http://192.168.1.20:3773#token=ABC
+ * Fills base ("http://host:port") and credential. Returns 1 on success.
+ */
+static int parse_pairing(const char *input, char *base, size_t base_size,
+                         char *credential, size_t cred_size, char *err,
+                         size_t err_size)
+{
+    char work[1600];
+    copy_text(work, sizeof(work), input);
+    /* Strip surrounding whitespace. */
+    char *start = work;
+    while (*start == ' ' || *start == '\n' || *start == '\r' || *start == '\t')
+        start++;
+    char *end = start + strlen(start);
+    while (end > start && (end[-1] == ' ' || end[-1] == '\n' || end[-1] == '\r' ||
+                           end[-1] == '\t'))
+        *--end = 0;
+
+    char *scheme = strstr(start, "://");
+    if (!scheme) {
+        snprintf(err, err_size, "That is not a link. It must start with http:// or https://.");
+        return 0;
+    }
+    size_t scheme_len = (size_t)(scheme - start);
+    if (!((scheme_len == 4 && strncmp(start, "http", 4) == 0) ||
+          (scheme_len == 5 && strncmp(start, "https", 5) == 0))) {
+        snprintf(err, err_size, "Only http:// and https:// links are supported.");
+        return 0;
+    }
+    char *authority = scheme + 3;
+    char *path = authority;
+    while (*path && *path != '/' && *path != '#' && *path != '?')
+        path++;
+    if (path == authority) {
+        snprintf(err, err_size, "The link has no server address.");
+        return 0;
+    }
+
+    size_t prefix = (size_t)(path - start);
+    if (prefix >= base_size)
+        prefix = base_size - 1;
+    memcpy(base, start, prefix);
+    base[prefix] = 0;
+
+    /* The token comes after '#token=' or '?token='. */
+    char *token = strstr(path, "token=");
+    if (!token) {
+        snprintf(err, err_size,
+                 "The link has no token. Run `t3 pair` again and copy the full link.");
+        return 0;
+    }
+    token += 6;
+    char *amp = strchr(token, '&');
+    if (amp)
+        *amp = 0;
+    decode_percent(token);
+    if (!token[0]) {
+        snprintf(err, err_size, "The token in the link is empty.");
+        return 0;
+    }
+    copy_text(credential, cred_size, token);
+    return 1;
+}
+
+/* ------------------------------------------------------------------ */
+/* Authentication                                                     */
+/* ------------------------------------------------------------------ */
+
+static void set_error(const char *text, int code)
+{
+    app.status = ST_ERROR;
+    if (code < 0)
+        snprintf(app.message, sizeof(app.message), "%s (network error %d)", text, -code);
+    else if (code > 0)
+        snprintf(app.message, sizeof(app.message), "%s (HTTP %d)", text, code);
+    else
+        snprintf(app.message, sizeof(app.message), "%s", text);
+}
+
+static int exchange_token(void)
+{
+    char cred[2200];
+    char body[3000];
+    if (!url_encode(app.credential, cred, sizeof(cred))) {
+        set_error("The token is too long.", 0);
+        return 0;
+    }
+    snprintf(body, sizeof(body),
+             "grant_type=%s&subject_token=%s&subject_token_type=%s"
+             "&requested_token_type=%s&client_label=PocketBook%%20Verse"
+             "&client_device_type=tablet&client_os=Linux",
+             GRANT_TYPE, cred, BOOTSTRAP_TYPE, ACCESS_TYPE);
+
+    char url[420];
+    snprintf(url, sizeof(url), "%s/oauth/token", app.base);
+    static char out[MAX_BODY];
+    int code = http_post_form(url, body, out);
+    if (code != 200) {
+        set_error("The server refused the pairing token.", code);
+        return 0;
+    }
+
+    jsmntok_t tokens[MAX_TOKENS];
+    int count = json_parse(out, tokens);
+    if (count < 1) {
+        set_error("The server returned bad JSON.", code);
+        return 0;
+    }
+    json_string(out, tokens, count, "access_token", app.token, sizeof(app.token));
+    app.expires_in = json_int(out, tokens, count, "expires_in", 0);
+    if (!app.token[0]) {
+        set_error("The reply had no access token.", code);
+        return 0;
+    }
+    return 1;
+}
+
+static int fetch_descriptor(void)
+{
+    char url[420];
+    snprintf(url, sizeof(url), "%s/.well-known/t3/environment", app.base);
+    static char out[MAX_BODY];
+    int code = http_get(url, NULL, out);
+    if (code != 200)
+        return 0;
+    jsmntok_t tokens[MAX_TOKENS];
+    int count = json_parse(out, tokens);
+    if (count < 1)
+        return 0;
+    json_string(out, tokens, count, "label", app.label, sizeof(app.label));
+    json_string(out, tokens, count, "serverVersion", app.version, sizeof(app.version));
+    json_string(out, tokens, count, "environmentId", app.environment_id,
+                sizeof(app.environment_id));
+    return 1;
+}
+
+static int check_session(void)
+{
+    char url[420];
+    snprintf(url, sizeof(url), "%s/api/auth/session", app.base);
+    static char out[MAX_BODY];
+    int code = http_get(url, app.token, out);
+    if (code != 200) {
+        if (code == 401 || code == 403)
+            set_error("The server rejected the token. Pair again.", code);
+        else
+            set_error("Could not read the session.", code);
+        return 0;
+    }
+    jsmntok_t tokens[MAX_TOKENS];
+    int count = json_parse(out, tokens);
+    if (count < 1) {
+        set_error("The session reply was not JSON.", code);
+        return 0;
+    }
+    app.status = ST_CONNECTED;
+    copy_text(app.message, sizeof(app.message),
+              "Paired and signed in. The server accepts this device.");
+    return 1;
+}
+
+static int connect_now(void)
+{
+    if (!app.base[0]) {
+        set_error("Add a pairing link first.", 0);
+        return 0;
+    }
+    app.status = ST_BUSY;
+    copy_text(app.message, sizeof(app.message), "Contacting the server...");
+    if (!exchange_token())
+        return 0;
+    fetch_descriptor();
+    return check_session();
+}
+
+/* ------------------------------------------------------------------ */
+/* Drawing                                                            */
+/* ------------------------------------------------------------------ */
+
+static const char *status_text(void)
+{
+    switch (app.status) {
+    case ST_UNPAIRED:
+        return "Not paired";
+    case ST_READY:
+        return "Ready";
+    case ST_BUSY:
+        return "Connecting";
+    case ST_CONNECTED:
+        return "Connected";
+    case ST_ERROR:
+        return "Problem";
+    }
+    return "?";
+}
+
+static void draw_button(int x, int y, int w, int h, const char *label)
+{
+    DrawRect(x, y, w, h, BLACK);
+    SetFont(font_body, BLACK);
+    DrawTextRect(x, y, w, h, label, ALIGN_CENTER | VALIGN_MIDDLE);
+}
+
+static void draw_all(void)
+{
+    int w = ScreenWidth();
+    ClearScreen();
+
+    /* Header */
+    SetFont(font_title, BLACK);
+    DrawTextRect(30, 24, w - 60, 54, "T3 Code", ALIGN_LEFT | VALIGN_TOP);
+    SetFont(font_small, DGRAY);
+    DrawTextRect(30, 76, w - 60, 26, "PocketBook Verse client", ALIGN_LEFT | VALIGN_TOP);
+    DrawLine(30, 112, w - 30, 112, BLACK);
+
+    /* Big status */
+    SetFont(font_status, BLACK);
+    DrawTextRect(30, 132, w - 60, 64, status_text(), ALIGN_LEFT | VALIGN_TOP);
+    SetFont(font_small, DGRAY);
+    char status[320];
+    snprintf(status, sizeof(status), "%s", app.message);
+    DrawTextRect(30, 204, w - 60, 92, status, ALIGN_LEFT | VALIGN_TOP);
+
+    /* Setup page address. Only useful before the first successful pair. */
+    if (app.status == ST_UNPAIRED || app.status == ST_READY) {
+        char ip[64];
+        char setup[192];
+        local_ip(ip, sizeof(ip));
+        if (ip[0])
+            snprintf(setup, sizeof(setup), "Open on your phone: http://%s:%d", ip, SETUP_PORT);
+        else
+            snprintf(setup, sizeof(setup), "Connect Wi-Fi to see the setup address.");
+        SetFont(font_body, BLACK);
+        DrawTextRect(30, 300, w - 60, 30, setup, ALIGN_LEFT | VALIGN_TOP);
+        SetFont(font_small, DGRAY);
+        DrawTextRect(30, 334, w - 60, 24,
+                     "Then paste the pairing link there. No typing on this screen.",
+                     ALIGN_LEFT | VALIGN_TOP);
+    }
+
+    /* Details */
+    int y = 380;
+    SetFont(font_small, DGRAY);
+    DrawTextRect(30, y, 150, 26, "Server", ALIGN_LEFT | VALIGN_TOP);
+    DrawTextRect(30, y + 28, 150, 26, "Device", ALIGN_LEFT | VALIGN_TOP);
+    DrawTextRect(30, y + 56, 150, 26, "Version", ALIGN_LEFT | VALIGN_TOP);
+    DrawTextRect(30, y + 84, 150, 26, "Token", ALIGN_LEFT | VALIGN_TOP);
+
+    SetFont(font_body, BLACK);
+    DrawTextRect(190, y, w - 220, 26, app.base[0] ? app.base : "not set",
+                 ALIGN_LEFT | VALIGN_TOP);
+    DrawTextRect(190, y + 28, w - 220, 26, app.label[0] ? app.label : "unknown",
+                 ALIGN_LEFT | VALIGN_TOP);
+    DrawTextRect(190, y + 56, w - 220, 26, app.version[0] ? app.version : "unknown",
+                 ALIGN_LEFT | VALIGN_TOP);
+    char tok[64];
+    if (app.token[0]) {
+        size_t n = strlen(app.token);
+        snprintf(tok, sizeof(tok), "saved (%u characters)", (unsigned)n);
+    } else {
+        snprintf(tok, sizeof(tok), "none");
+    }
+    DrawTextRect(190, y + 84, w - 220, 26, tok, ALIGN_LEFT | VALIGN_TOP);
+
+    DrawLine(30, 500, w - 30, 500, BLACK);
+
+    /* Buttons */
+    draw_button(30, 840, 330, 74, "Pair with link");
+    draw_button(398, 840, 330, 74, "Test connection");
+
+    /* Footer */
+    SetFont(font_small, DGRAY);
+    DrawTextRect(30, 940, w - 60, 26,
+                 "Pair: run `t3 pair`, then paste the link into the phone page above.",
+                 ALIGN_LEFT | VALIGN_TOP);
+    DrawTextRect(30, 972, w - 60, 26, "Home = exit", ALIGN_LEFT | VALIGN_TOP);
+
+    FullUpdate();
+}
+
+static void redraw(void)
+{
+    draw_all();
+}
+
+/* ------------------------------------------------------------------ */
+/* Keyboard and actions                                               */
+/* ------------------------------------------------------------------ */
+
+static char kb_buffer[1600];
+
+static void pairing_done(char *text)
+{
+    if (!text || !text[0])
+        return;
+    char err[256];
+    char base[256];
+    char cred[1024];
+    if (!parse_pairing(text, base, sizeof(base), cred, sizeof(cred), err, sizeof(err))) {
+        app.status = ST_ERROR;
+        copy_text(app.message, sizeof(app.message), err);
+        redraw();
+        return;
+    }
+    copy_text(app.base, sizeof(app.base), base);
+    copy_text(app.credential, sizeof(app.credential), cred);
+    copy_text(app.token, sizeof(app.token), "");
+    app.status = ST_READY;
+    copy_text(app.message, sizeof(app.message), "Token accepted. Contacting the server...");
+    redraw();
+    connect_now();
+    config_save();
+    redraw();
+}
+
+static void open_pair_keyboard(void)
+{
+    copy_text(kb_buffer, sizeof(kb_buffer), "");
+    OpenKeyboard("Paste the T3 Code pairing link", kb_buffer, sizeof(kb_buffer) - 1,
+                 0, pairing_done);
+}
+
+static int inside(int x, int y, int rx, int ry, int rw, int rh)
+{
+    return x >= rx && x < rx + rw && y >= ry && y < ry + rh;
+}
+
+static void handle_touch(int x, int y)
+{
+    if (inside(x, y, 30, 840, 330, 74)) {
+        open_pair_keyboard();
+        return;
+    }
+    if (inside(x, y, 398, 840, 330, 74)) {
+        if (app.status == ST_BUSY)
+            return;
+        redraw();
+        connect_now();
+        config_save();
+        redraw();
+        return;
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* InkView entry                                                      */
+/* ------------------------------------------------------------------ */
+
+static int main_handler(int type, int par1, int par2)
+{
+    switch (type) {
+    case EVT_INIT:
+        /* Use the full 758x1024 panel, or later full updates shift by 70px. */
+        SetPanelType(PANEL_DISABLED);
+        font_title = OpenFont(DEFAULTFONTB, 40, 1);
+        font_status = OpenFont(DEFAULTFONTB, 32, 1);
+        font_body = OpenFont(DEFAULTFONT, 22, 1);
+        font_small = OpenFont(DEFAULTFONT, 17, 1);
+        config_load();
+        pthread_t th;
+        if (pthread_create(&th, NULL, setup_server, NULL) == 0)
+            pthread_detach(th);
+        SetWeakTimer("pairpoll", poll_link, 300);
+        break;
+
+    case EVT_SHOW:
+        redraw();
+        return 1;
+
+    case EVT_POINTERUP:
+        handle_touch(par1, par2);
+        return 1;
+
+    case EVT_KEYDOWN:
+        if (par1 == IV_KEY_HOME)
+            CloseApp();
+        else if (par1 == IV_KEY_MENU)
+            open_pair_keyboard();
+        return 1;
+
+    case EVT_EXIT:
+        if (font_title)
+            CloseFont(font_title);
+        if (font_status)
+            CloseFont(font_status);
+        if (font_body)
+            CloseFont(font_body);
+        if (font_small)
+            CloseFont(font_small);
+        break;
+    }
+    return 0;
+}
+
+int main(void)
+{
+    curl_global_init(CURL_GLOBAL_DEFAULT);
+    mkdir(APP_DIR, 0777);
+    InkViewMain(main_handler);
+    return 0;
+}
