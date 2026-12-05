@@ -1,0 +1,5 @@
+build/
+apps/
+*.o
+*.raw
+dist/

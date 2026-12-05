@@ -1,52 +1,175 @@
-# t3reader
+# PB629 T3 Code Reader
 
-A T3 Code client for the PocketBook Verse (PB629). This first version pairs
-the reader with a T3 Code server and proves the session works.
+A native T3 Code client for the PocketBook Verse (PB629) e-reader.
 
-## Main screen
+The app is written in C with the PocketBook InkView library. It shows and
+filters your T3 Code threads on the e-ink screen. The agent still runs on your
+computer. The reader is the client.
 
-When the reader is connected, the main screen shows the thread list:
+Target device: PocketBook Verse, model PB629. Do not expect it to run on other
+models.
 
-- A top bar with the T3 icon, a search field, and folder, compose, refresh and
-  settings icons from Lucide.
-- A Working section at the top with a dashed-circle icon, for threads that are
-  running now. Each working card shows the elapsed time, and the time updates
-  every minute on its own.
-- Three more sections: Done, Snoozed and Settled, each with a count.
-- Thread cards with the project badge, project name, time, title, machine name,
-  and Snooze and Settle actions.
-- Settled threads appear as compact rows with Un-Settle.
-- Page Down and Page Up scroll the list; a swipe also scrolls. Click the
-  scrollbar track to jump to that place.
-- Tap a section header to collapse or expand it. The chevron shows the state.
-  The scroll position stays when a section opens or closes.
-- Tap the folder to choose a project. Tap a project name on a card to filter by
-  that project. All projects and No project are both choices.
-- Tap the refresh icon to load the thread list again.
-- Cards, badges and the search field have rounded corners.
+## Screenshots
 
-The icons are embedded in the binary as black PNGs rendered from Lucide
-(`icons/`). The SVG source and the PNG are both kept.
+![Thread list](docs/screenshots/home.png)
 
-## Settings
+| Working section | Project picker |
+|---|---|
+| ![Working](docs/screenshots/working.png) | ![Projects](docs/screenshots/projects.png) |
+| **Settings** | **Filtered list** |
+| ![Settings](docs/screenshots/settings.png) | ![Filtered](docs/screenshots/filtered.png) |
 
-Tap the gear icon on the thread screen. The panel has two parts:
+The app also has its own icon in the reader's app library:
 
-- **Connection**: server, gate secret state, T3 Connect state, and connection
-  status. Buttons: Test connection, Pair with link, T3 Connect machines.
-- **Machine**: machine name, environment id and server version.
+![App library](docs/screenshots/app-library.png)
 
-Refresh threads reloads the list. The arrow on the left returns to the list.
+## What works
+
+- Pair with a T3 Code server through a one-time pairing link.
+- Pair through a public HTTPS address with a secret gate header.
+- Save the server, the access token and the gate secret on the reader.
+- Reconnect by itself after a restart.
+- Show real threads from the server, grouped as Working, Done, Snoozed and
+  Settled.
+- Show a running thread with a dashed circle and the elapsed time. The time
+  updates every minute.
+- Collapse and expand each section. The scroll position stays.
+- Scroll with the page buttons, a swipe, or a click on the scrollbar.
+- Filter by project from the folder icon or by tapping a project on a card.
+- Search threads by title, project or machine name.
+- Show connection and machine details in Settings.
+- Refresh the thread list.
+- Appear as **T3 Code** with the T3 icon in the app library.
+
+## What does not work yet
+
+- Snooze, Settle and Un-Settle are drawn but not sent to the server. The
+  commands need a WebSocket RPC call (`orchestration.dispatchCommand`). This is
+  the next task.
+- There is no thread detail screen and no chat input yet. This is planned as a
+  separate piece.
+- The T3 Connect relay can list machines but cannot open them. See
+  [T3 Connect](#t3-connect).
+- Touch swipe scrolling is implemented but not yet checked on the emulator.
+
+## How it connects
+
+```text
+PocketBook reader
+    |  HTTPS + X-T3-Gate
+    v
+Nginx Proxy Manager on the always-on Proxmox host
+    |  LAN
+    v
+T3 Code server on the gaming computer (port 3773)
+```
+
+The gaming computer accepts no inbound connection. Only the Proxmox host is
+public, on port 443. The gate rejects a request that does not carry the secret
+header.
+
+For the LAN-only case, the reader can talk to the server directly. No gate is
+needed then.
+
+### Pairing
+
+1. On the T3 Code host, run `t3 pair`.
+2. Copy the link. It looks like
+   `http://192.168.1.30:3773/pair#token=ABCD1234`.
+3. Open the reader's setup page, or type the link into the reader.
+4. The app exchanges the one-time token at `/oauth/token` for a 30-day access
+   token.
+5. It checks `/api/auth/session` and shows **Connected**.
+
+For the public address, add the gate secret to the link:
+
+```text
+https://t3.example.com/pair#token=ABCD1234&gate=SECRET
+```
+
+The app reads both parts. It saves the secret and sends `X-T3-Gate: SECRET` on
+every request.
+
+### Thread data
+
+```text
+GET /api/orchestration/shell?omitIdleSubagents=1&omitOlderSettled=1
+    Authorization: Bearer <access token>
+    X-T3-Gate: <secret>
+    x-t3-orchestration-protocol: 2
+```
+
+The app reads `threads` and `projects` from the JSON. It draws the real data.
+If the server is off or the request fails, the list does not appear.
+
+## Build
+
+The build uses the PocketBook SDK 6.10 for B288. The default path is
+`~/pocketbook-dev/SDK-B288-6.10`. Override it with `SDK=`.
+
+```sh
+make
+make check
+```
+
+The output is `apps/t3reader.app`, an ARM 32-bit soft-float binary.
+
+## Install and test in the emulator
+
+The emulator and its scripts live in the `pb629-dev` repository.
+
+```sh
+cd ~/pocketbook-dev/pb629-dev
+./scripts/emu-start.sh
+./scripts/install.sh --serial ../pb629-t3reader/apps/t3reader.app
+```
+
+Then open **Apps** on the reader and tap **T3 Code**.
+
+Useful commands:
+
+```sh
+./scripts/qmp.sh screendump /tmp/screen.png
+./scripts/logs.sh -f
+./scripts/emu-stop.sh
+```
+
+### Emulator notes
+
+- The emulated reader uses `10.0.2.15`. The host cannot reach it directly.
+  Test the setup page from inside the guest.
+- The guest network can be off. Turn it on with
+  `/ebrmain/bin/netagent net on`, and bring up loopback with
+  `ip link set lo up`.
+- The stock firmware powers the guest off after a while. To stop that, set
+  `poweroff=0`, `keylock=0` and `demo_mode_timer=0` in both
+  `/mnt/ext1/system/config/global.cfg` and `global.cfg.back`. Reboot once.
+- The setup page listens on port 8099 on the reader.
+
+### Setup page
+
+The app serves a small page on the reader's local address:
+
+```text
+http://<reader-ip>:8099/
+```
+
+Open it on a phone. Paste the pairing link. No typing on the e-ink keyboard.
+
+Inside the emulator, test it with:
+
+```sh
+./scripts/guest.py "curl -s -X POST --data-urlencode 'url=https://host/pair#token=TOKEN&gate=SECRET' http://127.0.0.1:8099/pair"
+```
 
 ## App library icon
 
-The reader launcher does not read `icon.png` inside the app folder. It reads a
-BMP pair and an entry in `view.json`:
+The reader launcher does not use `icon.png` inside the app folder. It uses a
+BMP pair and an entry in `view.json`.
 
-- `applications/icons/t3reader.bmp` and `t3reader_f.bmp`, 8-bit BMP, at most
-  106 px wide and 128 px tall.
-- `/mnt/ext1/system/config/desktop/view.json`, with key `U_t3reader` and the
-  app added to a group:
+1. Copy `t3reader.bmp` and `t3reader_f.bmp` to
+   `/mnt/ext1/applications/icons/`.
+2. Add an entry to `/mnt/ext1/system/config/desktop/view.json`:
 
 ```json
 "U_t3reader": {
@@ -57,86 +180,64 @@ BMP pair and an entry in `view.json`:
 }
 ```
 
-The app is listed in `@General`, so it appears on the first Apps page.
+3. Add `"U_t3reader"` to a group, for example `@General`. Without a group, the
+   app disappears from the list.
 
-## What it does now
+BMP rules: 8-bit, at most 106 pixels wide and 128 tall. A 256-entry grayscale
+palette works. A 4-bit image and a 128-pixel width did not work.
 
-- Shows a setup page address on the e-reader screen.
-- Accepts a T3 Code pairing link from a phone or computer over the local
-  network, so you do not type on the e-ink keyboard.
-- Exchanges the one-time token for a 30-day access token.
-- Checks `/api/auth/session` and shows **Connected** on success.
-- Saves the server and token in `config.json` on the reader.
-- Signs in to **T3 Connect** with a device code. The screen shows a code and
-  `https://accounts.t3.codes/device`. You approve it on a phone or computer.
-  The app then keeps a Clerk session token.
-- Lists the machines linked to your T3 Connect account, with their relay
-  addresses.
-- Turns the reader's Wi-Fi on when it needs the network.
+## The screen
 
-## What it does not do yet
+The reader screen is 758 x 1024 pixels, black and white. The app uses:
 
-- A thread cannot be opened yet. The list is read-only.
-- It does not start agents or send prompts.
-- Snooze, Settle and Un-Settle are shown but do nothing yet.
-- The relay machine list is read-only. Connecting to a machine through the
-  relay needs a DPoP key and the `/v1/environments/:id/connect` call, which is
-  not built yet.
+- The T3 icon and a search field in the top bar.
+- Lucide icons, rasterised to black PNGs and embedded in the binary.
+- Rounded cards, badges and fields.
+- A dotted scrollbar with a solid thumb.
+- Page buttons, swipe and scrollbar click to move.
 
-## Build
+Icons: search, folder, folder-open, square-pen, funnel (unused), settings,
+monitor, alarm-clock, check, chevron-down, chevron-right, undo-2, arrow-left,
+refresh-cw and circle-dashed.
 
-```sh
-make
-make check
-```
+## T3 Connect
 
-## Install in the emulator
+T3 Connect was tested. The result:
 
-From `pb629-dev`:
+- Device-code sign-in works. The reader asks Clerk for a code. The user
+  approves it on a phone. The app keeps the Clerk token.
+- The machine list works. `GET https://relay.t3.codes/v1/environments` with the
+  Clerk token as a Bearer token returns the linked machines.
+- Opening a machine through the relay does not work. `/v1/client/dpop-token`
+  requires a Clerk **session** token with the `t3-relay` audience. A device-code
+  OAuth token has no audience, so the relay answers `invalid_bearer`.
+- This is a limit of the relay design, not a bug in this app. A fix needs a
+  change in T3 Code, or a bridge from a signed-in client, or the public HTTPS
+  route used here.
 
-```sh
-./scripts/install.sh --serial t3reader/apps/t3reader.app
-```
-
-Then open **Apps** on the reader and tap **T3 Code**.
-
-## Pair
-
-1. On the computer that runs T3 Code, run `t3 pair`.
-2. Look at the reader screen for the setup address, such as
-   `http://192.168.1.55:8099`.
-3. Open that address on your phone or computer.
-4. Paste the pairing link and send it.
-5. The reader connects and shows **Connected**.
-
-### Through a public Nginx route
-
-The reader also works through a public HTTPS address. At home, Nginx Proxy
-Manager forwards `t3.oimcloud.myaddr.tools` to the T3 Code server on port 3773.
-
-The route asks for the header `X-T3-Gate`. Put the secret in the link itself:
+## Repository layout
 
 ```text
-https://t3.oimcloud.myaddr.tools/pair#token=TOKEN&gate=SECRET
+main.c            the app
+Makefile          ARM build
+jsmn.h            JSON parser
+icon.png          header icon
+icon_png.h        header icon bytes
+icons/            Lucide SVG and PNG sources
+icons_png.h       embedded icon bytes
+t3reader.bmp      app library icon
+t3reader_f.bmp    app library focused icon
+docs/             process notes and screenshots
 ```
 
-The app reads the secret, saves it, and sends the header on every request.
-Without the header, Nginx answers 403.
+## Development notes
 
-## Emulator note
+The full process, decisions and traps are in
+[docs/DEVELOPMENT.md](docs/DEVELOPMENT.md). Read it before you change the UI or
+the icon.
 
-The emulated reader uses `10.0.2.15`, which the host cannot reach directly.
-To test the setup page inside the emulator, run the request from the guest:
+## Credits
 
-```sh
-./scripts/guest.py "curl -s -X POST --data-urlencode 'url=http://10.0.2.2:3773/pair#token=TOKEN' http://127.0.0.1:8099/pair"
-```
-
-Also make sure the guest network is on:
-
-```sh
-./scripts/guest.py "ip link set lo up; /ebrmain/bin/netagent net on"
-```
-
-The emulator turns the radio off after a short time. Turn it back on with
-`netagent net on`.
+- T3 Code: https://github.com/pingdotgg/t3code
+- Lucide icons: https://lucide.dev
+- PocketBook SDK 6.10 and InkView documentation.
