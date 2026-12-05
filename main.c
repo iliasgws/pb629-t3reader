@@ -21,6 +21,7 @@
  */
 
 #include <arpa/inet.h>
+#include <ctype.h>
 #include <ifaddrs.h>
 #include <netinet/in.h>
 #include <pthread.h>
@@ -36,8 +37,10 @@
 #include <curl/curl.h>
 
 #include "inkview.h"
+#define JSMN_PARENT_LINKS
 #include "jsmn.h"
 #include "icon_png.h"
+#include "icons_png.h"
 
 #define APP_NAME "t3reader"
 #define APP_DIR "/mnt/ext1/applications/" APP_NAME
@@ -81,6 +84,7 @@ typedef struct {
     char version[64];
     char environment_id[64];
     int expires_in;
+    int threads_loaded;
     status_t status;
     char message[768];
 } app_t;
@@ -92,6 +96,33 @@ static ifont *font_small;
 static ifont *font_status;
 static ibitmap *icon;
 static int boot_checked;
+
+/* Main screen data. */
+#define MAX_THREADS 80
+#define MAX_PROJECTS 80
+typedef struct {
+    char id[64];
+    char project_id[64];
+    char title[160];
+    char project[96];
+    char updated[32];
+    char machine[48];
+    int settled;
+    int snoozed;
+} thread_row;
+
+static thread_row threads[MAX_THREADS];
+static int thread_count;
+static struct { char id[64]; char title[96]; } projects[MAX_PROJECTS];
+static int project_count;
+static int scroll_y;
+static int content_height;
+
+enum {
+    IC_SEARCH, IC_FOLDER, IC_PEN, IC_FUNNEL, IC_SETTINGS, IC_MONITOR,
+    IC_ALARM, IC_CHECK, IC_CHEV_D, IC_CHEV_R, IC_UNDO, IC_COUNT
+};
+static ibitmap *icon_bmps[IC_COUNT];
 
 /* The setup page runs on a background thread and hands one link to the UI. */
 static volatile int g_link_ready;
@@ -1032,6 +1063,415 @@ static void fetch_relay_envs(void)
     redraw();
 }
 
+/* ------------------------------------------------------------------ */
+/* Thread list                                                        */
+/* ------------------------------------------------------------------ */
+
+typedef struct {
+    char *data;
+    size_t size;
+    size_t used;
+} big_sink;
+
+static size_t big_write(char *ptr, size_t size, size_t nmemb, void *userdata)
+{
+    big_sink *s = (big_sink *)userdata;
+    size_t n = size * nmemb;
+    if (s->used + n >= s->size)
+        n = s->size - s->used - 1;
+    memcpy(s->data + s->used, ptr, n);
+    s->used += n;
+    s->data[s->used] = 0;
+    return size * nmemb;
+}
+
+static int http_get_shell(const char *url, char *out, size_t cap)
+{
+    CURL *curl = curl_easy_init();
+    if (!curl)
+        return -1;
+    out[0] = 0;
+    struct curl_slist *headers = NULL;
+    headers = curl_slist_append(headers, "Accept: application/json");
+    headers = curl_slist_append(headers, "x-t3-orchestration-protocol: 2");
+    char auth[1300];
+    snprintf(auth, sizeof(auth), "Authorization: Bearer %s", app.token);
+    headers = curl_slist_append(headers, auth);
+    if (app.gate_name[0] && app.gate_value[0]) {
+        char gate[400];
+        snprintf(gate, sizeof(gate), "%s: %s", app.gate_name, app.gate_value);
+        headers = curl_slist_append(headers, gate);
+    }
+    big_sink sink = {out, cap, 0};
+    curl_easy_setopt(curl, CURLOPT_URL, url);
+    curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
+    curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 10L);
+    curl_easy_setopt(curl, CURLOPT_TIMEOUT, 30L);
+    curl_easy_setopt(curl, CURLOPT_USERAGENT, "t3reader-pb629/0.2");
+    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, big_write);
+    curl_easy_setopt(curl, CURLOPT_WRITEDATA, &sink);
+    curl_easy_setopt(curl, CURLOPT_CAINFO, CA_BUNDLE);
+    CURLcode rc = curl_easy_perform(curl);
+    long code = 0;
+    curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &code);
+    curl_slist_free_all(headers);
+    curl_easy_cleanup(curl);
+    return rc == CURLE_OK ? (int)code : -(int)rc;
+}
+
+static jsmntok_t *top_key(const char *js, jsmntok_t *t, int count, const char *key)
+{
+    for (int i = 0; i < count; i++) {
+        if (t[i].parent == 0 && t[i].type == JSMN_STRING && token_eq(js, &t[i], key))
+            return &t[i + 1];
+    }
+    return NULL;
+}
+
+static jsmntok_t *obj_get(const char *js, jsmntok_t *t, int count, int obj, const char *key)
+{
+    for (int i = obj + 1; i < count; i++) {
+        if (t[i].start >= t[obj].end)
+            break;
+        if (t[i].parent != obj)
+            continue;
+        if (token_eq(js, &t[i], key))
+            return &t[i + 1];
+    }
+    return NULL;
+}
+
+static int tok_str(const char *js, jsmntok_t *t, char *out, size_t size)
+{
+    if (!t || t->type != JSMN_STRING) {
+        if (size)
+            out[0] = 0;
+        return 0;
+    }
+    int len = t->end - t->start;
+    if (len > (int)size - 1)
+        len = (int)size - 1;
+    memcpy(out, js + t->start, len);
+    out[len] = 0;
+    return 1;
+}
+
+static void rel_time(const char *iso, char *out, size_t size)
+{
+    out[0] = 0;
+    int Y, M, D, h, m, s;
+    if (sscanf(iso, "%d-%d-%dT%d:%d:%d", &Y, &M, &D, &h, &m, &s) < 5)
+        return;
+    struct tm tm;
+    memset(&tm, 0, sizeof(tm));
+    tm.tm_year = Y - 1900;
+    tm.tm_mon = M - 1;
+    tm.tm_mday = D;
+    tm.tm_hour = h;
+    tm.tm_min = m;
+    tm.tm_sec = s;
+    time_t t = timegm(&tm);
+    long d = (long)(time(NULL) - t);
+    if (d < 0)
+        d = 0;
+    if (d < 60)
+        snprintf(out, size, "now");
+    else if (d < 3600)
+        snprintf(out, size, "%ld min ago", d / 60);
+    else if (d < 86400)
+        snprintf(out, size, "%ld hours ago", d / 3600);
+    else
+        snprintf(out, size, "%ld days ago", d / 86400);
+}
+
+static const char *project_title(const char *id)
+{
+    for (int i = 0; i < project_count; i++)
+        if (strcmp(projects[i].id, id) == 0)
+            return projects[i].title;
+    return "No project";
+}
+
+static void fetch_threads(void)
+{
+    if (!app.base[0] || !app.token[0])
+        return;
+    char url[520];
+    snprintf(url, sizeof(url),
+             "%s/api/orchestration/shell?omitIdleSubagents=1&omitOlderSettled=1", app.base);
+    const size_t cap = 700000;
+    char *body = (char *)malloc(cap);
+    if (!body)
+        return;
+    int code = http_get_shell(url, body, cap);
+    if (code != 200) {
+        free(body);
+        return;
+    }
+    jsmntok_t *t = (jsmntok_t *)malloc(sizeof(jsmntok_t) * 32768);
+    if (!t) {
+        free(body);
+        return;
+    }
+    jsmn_parser parser;
+    jsmn_init(&parser);
+    int n = jsmn_parse(&parser, body, strlen(body), t, 32768);
+    if (n < 1) {
+        free(t);
+        free(body);
+        return;
+    }
+
+    project_count = 0;
+    jsmntok_t *pa = top_key(body, t, n, "projects");
+    if (pa && pa->type == JSMN_ARRAY) {
+        int ai = (int)(pa - t);
+        for (int i = ai + 1; i < n && t[i].start < pa->end && project_count < MAX_PROJECTS; i++) {
+            if (t[i].parent != ai || t[i].type != JSMN_OBJECT)
+                continue;
+            jsmntok_t *id = obj_get(body, t, n, i, "id");
+            jsmntok_t *title = obj_get(body, t, n, i, "title");
+            if (!tok_str(body, id, projects[project_count].id, sizeof(projects[0].id)))
+                continue;
+            tok_str(body, title, projects[project_count].title, sizeof(projects[0].title));
+            project_count++;
+        }
+    }
+
+    thread_count = 0;
+    jsmntok_t *ta = top_key(body, t, n, "threads");
+    if (ta && ta->type == JSMN_ARRAY) {
+        int ai = (int)(ta - t);
+        for (int i = ai + 1; i < n && t[i].start < ta->end && thread_count < MAX_THREADS; i++) {
+            if (t[i].parent != ai || t[i].type != JSMN_OBJECT)
+                continue;
+            thread_row *r = &threads[thread_count];
+            memset(r, 0, sizeof(*r));
+            jsmntok_t *id = obj_get(body, t, n, i, "id");
+            jsmntok_t *title = obj_get(body, t, n, i, "title");
+            jsmntok_t *pid = obj_get(body, t, n, i, "projectId");
+            jsmntok_t *upd = obj_get(body, t, n, i, "updatedAt");
+            jsmntok_t *set = obj_get(body, t, n, i, "settledAt");
+            jsmntok_t *sno = obj_get(body, t, n, i, "snoozedUntil");
+            if (!tok_str(body, id, r->id, sizeof(r->id)))
+                continue;
+            tok_str(body, title, r->title, sizeof(r->title));
+            tok_str(body, pid, r->project_id, sizeof(r->project_id));
+            tok_str(body, upd, r->updated, sizeof(r->updated));
+            r->settled = set && set->type == JSMN_STRING;
+            r->snoozed = sno && sno->type == JSMN_STRING;
+            copy_text(r->project, sizeof(r->project), project_title(r->project_id));
+            copy_text(r->machine, sizeof(r->machine), app.label[0] ? app.label : "server");
+            thread_count++;
+        }
+    }
+    app.threads_loaded = 1;
+    free(t);
+    free(body);
+}
+
+static void load_icons(void)
+{
+    char dir[180];
+    snprintf(dir, sizeof(dir), "%s/icons", APP_DIR);
+    mkdir(dir, 0777);
+    for (int i = 0; i < IC_COUNT; i++) {
+        char path[260];
+        snprintf(path, sizeof(path), "%s/%s.png", dir, ICON_TABLE[i].name);
+        FILE *f = fopen(path, "rb");
+        int need = 1;
+        if (f) {
+            fseek(f, 0, SEEK_END);
+            long size = ftell(f);
+            fclose(f);
+            need = size != (long)ICON_TABLE[i].len;
+        }
+        if (need) {
+            f = fopen(path, "wb");
+            if (f) {
+                fwrite(ICON_TABLE[i].data, 1, ICON_TABLE[i].len, f);
+                fclose(f);
+            }
+        }
+        icon_bmps[i] = LoadPNGStretch(path, 48, 48, 1, 1);
+    }
+}
+
+static void draw_icon(int idx, int x, int y, int size)
+{
+    if (idx >= 0 && idx < IC_COUNT && icon_bmps[idx])
+        StretchBitmap(x, y, size, size, icon_bmps[idx], 0);
+}
+
+static void fit_text(const char *src, int max_w, char *out, size_t size)
+{
+    copy_text(out, size, src);
+    int len = (int)strlen(out);
+    while (len > 3 && StringWidth(out) > max_w)
+        out[--len] = 0;
+    if (len < (int)strlen(src)) {
+        if (len > (int)size - 4)
+            len = (int)size - 4;
+        out[len] = 0;
+        strcat(out, "...");
+    }
+}
+
+static void initials(const char *text, char *out, size_t size)
+{
+    out[0] = 0;
+    int used = 0;
+    for (const char *p = text; *p && used < 2; p++) {
+        if (isalnum((unsigned char)*p) && (p == text || !isalnum((unsigned char)p[-1]))) {
+            out[used++] = (char)toupper((unsigned char)*p);
+        }
+    }
+    if (!used) {
+        out[0] = '?';
+        out[1] = 0;
+    } else {
+        out[used] = 0;
+    }
+}
+
+static int draw_section(const char *title, int count, int y, int chevron)
+{
+    SetFont(font_status, DGRAY);
+    DrawTextRect(24, y, 460, 46, title, ALIGN_LEFT | VALIGN_TOP);
+    char buf[16];
+    snprintf(buf, sizeof(buf), "%d", count);
+    SetFont(font_body, DGRAY);
+    DrawTextRect(620, y + 10, 50, 30, buf, ALIGN_RIGHT | VALIGN_TOP);
+    draw_icon(chevron, 690, y + 8, 28);
+    return y + 54;
+}
+
+static void draw_card(int index, int y)
+{
+    thread_row *r = &threads[index];
+    DrawRect(24, y, 710, 150, BLACK);
+    DrawRect(44, y + 20, 46, 46, BLACK);
+    char ini[8];
+    initials(r->project, ini, sizeof(ini));
+    SetFont(font_body, BLACK);
+    DrawTextRect(44, y + 20, 46, 46, ini, ALIGN_CENTER | VALIGN_MIDDLE);
+    SetFont(font_small, DGRAY);
+    DrawTextRect(104, y + 22, 300, 26, r->project, ALIGN_LEFT | VALIGN_TOP);
+    char rel[40];
+    rel_time(r->updated, rel, sizeof(rel));
+    DrawTextRect(540, y + 22, 170, 26, rel, ALIGN_RIGHT | VALIGN_TOP);
+    SetFont(font_body, BLACK);
+    char fit[200];
+    fit_text(r->title, 650, fit, sizeof(fit));
+    DrawTextRect(44, y + 78, 650, 32, fit, ALIGN_LEFT | VALIGN_TOP);
+    draw_icon(IC_MONITOR, 44, y + 118, 22);
+    SetFont(font_small, DGRAY);
+    DrawTextRect(74, y + 114, 220, 28, r->machine, ALIGN_LEFT | VALIGN_TOP);
+    draw_icon(IC_ALARM, 470, y + 116, 22);
+    DrawTextRect(500, y + 114, 80, 28, "Snooze", ALIGN_LEFT | VALIGN_TOP);
+    draw_icon(IC_CHECK, 600, y + 116, 22);
+    DrawTextRect(630, y + 114, 80, 28, "Settle", ALIGN_LEFT | VALIGN_TOP);
+}
+
+static void draw_compact(int index, int y, int undo)
+{
+    thread_row *r = &threads[index];
+    DrawRect(24, y, 710, 50, BLACK);
+    DrawRect(40, y + 7, 36, 36, BLACK);
+    char ini[8];
+    initials(r->project, ini, sizeof(ini));
+    SetFont(font_small, BLACK);
+    DrawTextRect(40, y + 7, 36, 36, ini, ALIGN_CENTER | VALIGN_MIDDLE);
+    SetFont(font_body, BLACK);
+    char fit[80];
+    fit_text(r->title, 380, fit, sizeof(fit));
+    DrawTextRect(88, y + 11, 390, 30, fit, ALIGN_LEFT | VALIGN_TOP);
+    if (undo) {
+        draw_icon(IC_UNDO, 492, y + 13, 22);
+        SetFont(font_small, DGRAY);
+        DrawTextRect(520, y + 11, 100, 28, "Un-Settle", ALIGN_LEFT | VALIGN_TOP);
+    }
+    char rel[40];
+    rel_time(r->updated, rel, sizeof(rel));
+    SetFont(font_small, DGRAY);
+    DrawTextRect(590, y + 11, 120, 28, rel, ALIGN_RIGHT | VALIGN_TOP);
+}
+
+static void draw_topbar(void)
+{
+    int w = ScreenWidth();
+    FillArea(0, 0, w, 96, WHITE);
+    if (icon)
+        StretchBitmap(24, 18, 56, 56, icon, 0);
+    DrawRect(100, 26, 360, 50, BLACK);
+    draw_icon(IC_SEARCH, 112, 38, 26);
+    SetFont(font_body, DGRAY);
+    DrawTextRect(148, 35, 300, 32, "Search for threads", ALIGN_LEFT | VALIGN_TOP);
+    draw_icon(IC_FOLDER, 486, 34, 32);
+    draw_icon(IC_PEN, 538, 34, 32);
+    draw_icon(IC_FUNNEL, 590, 34, 32);
+    draw_icon(IC_SETTINGS, 642, 34, 32);
+}
+
+static void draw_threads(void)
+{
+    ClearScreen();
+    int done = 0, snoozed = 0, settled = 0;
+    for (int i = 0; i < thread_count; i++) {
+        if (threads[i].settled)
+            settled++;
+        else if (threads[i].snoozed)
+            snoozed++;
+        else
+            done++;
+    }
+
+    int y = 104 - scroll_y;
+    y = draw_section("Done", done, y, IC_CHEV_D);
+    int shown = 0;
+    for (int i = 0; i < thread_count && shown < 3; i++) {
+        if (!threads[i].settled && !threads[i].snoozed) {
+            draw_card(i, y);
+            y += 164;
+            shown++;
+        }
+    }
+    y = draw_section("Snoozed", snoozed, y, IC_CHEV_R);
+    shown = 0;
+    for (int i = 0; i < thread_count && shown < 3; i++) {
+        if (!threads[i].settled && threads[i].snoozed) {
+            draw_compact(i, y, 0);
+            y += 60;
+            shown++;
+        }
+    }
+    y = draw_section("Settled", settled, y, IC_CHEV_D);
+    shown = 0;
+    for (int i = 0; i < thread_count && shown < 12; i++) {
+        if (threads[i].settled) {
+            draw_compact(i, y, 1);
+            y += 60;
+            shown++;
+        }
+    }
+    content_height = y + scroll_y;
+
+    draw_topbar();
+
+    if (content_height > 900) {
+        int track = 860, top = 110;
+        int thumb = track * 900 / content_height;
+        if (thumb < 40)
+            thumb = 40;
+        int max_scroll = content_height - 900;
+        if (max_scroll < 1)
+            max_scroll = 1;
+        int pos = top + scroll_y * (track - thumb) / max_scroll;
+        FillArea(744, pos, 5, thumb, BLACK);
+    }
+    FullUpdate();
+}
+
 static int connect_now(void)
 {
     if (!app.base[0]) {
@@ -1057,8 +1497,10 @@ static int connect_now(void)
 
     fetch_descriptor();
     int session = check_session();
-    if (session == 1)
+    if (session == 1) {
+        fetch_threads();
         return 1;
+    }
     if (session < 0)
         return 0;
 
@@ -1068,8 +1510,10 @@ static int connect_now(void)
                   "Saved token rejected. Trying the pairing token...");
         if (exchange_token()) {
             fetch_descriptor();
-            if (check_session() == 1)
+            if (check_session() == 1) {
+                fetch_threads();
                 return 1;
+            }
         }
     }
     set_error("The saved token is no longer valid. Pair the reader again.", 0);
@@ -1135,6 +1579,10 @@ static void load_icon(void)
 
 static void draw_all(void)
 {
+    if (app.status == ST_CONNECTED && app.threads_loaded) {
+        draw_threads();
+        return;
+    }
     int w = ScreenWidth();
     ClearScreen();
 
@@ -1355,6 +1803,7 @@ static int main_handler(int type, int par1, int par2)
         font_body = OpenFont(DEFAULTFONT, 22, 1);
         font_small = OpenFont(DEFAULTFONT, 17, 1);
         load_icon();
+        load_icons();
         config_load();
         pthread_t th;
         if (pthread_create(&th, NULL, setup_server, NULL) == 0)
@@ -1386,6 +1835,18 @@ static int main_handler(int type, int par1, int par2)
             CloseApp();
         else if (par1 == IV_KEY_MENU)
             open_pair_keyboard();
+        else if (app.status == ST_CONNECTED && app.threads_loaded &&
+                 (par1 == IV_KEY_NEXT || par1 == IV_KEY_PREV)) {
+            int max_scroll = content_height - 900;
+            if (max_scroll < 0)
+                max_scroll = 0;
+            scroll_y += (par1 == IV_KEY_NEXT) ? 300 : -300;
+            if (scroll_y > max_scroll)
+                scroll_y = max_scroll;
+            if (scroll_y < 0)
+                scroll_y = 0;
+            redraw();
+        }
         return 1;
 
     case EVT_EXIT:

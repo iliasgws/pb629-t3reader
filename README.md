@@ -3,6 +3,42 @@
 A T3 Code client for the PocketBook Verse (PB629). This first version pairs
 the reader with a T3 Code server and proves the session works.
 
+## Main screen
+
+When the reader is connected, the main screen shows the thread list:
+
+- A top bar with the T3 icon, a search field, and folder, compose, filter and
+  settings icons from Lucide.
+- Three sections: Done, Snoozed and Settled, each with a count.
+- Thread cards with the project badge, project name, time, title, machine name,
+  and Snooze and Settle actions.
+- Settled threads appear as compact rows with Un-Settle.
+- Page Down and Page Up scroll the list.
+
+The icons are embedded in the binary as black PNGs rendered from Lucide
+(`icons/`). The SVG source and the PNG are both kept.
+
+## App library icon
+
+The reader launcher does not read `icon.png` inside the app folder. It reads a
+BMP pair and an entry in `view.json`:
+
+- `applications/icons/t3reader.bmp` and `t3reader_f.bmp`, 8-bit BMP, at most
+  106 px wide and 128 px tall.
+- `/mnt/ext1/system/config/desktop/view.json`, with key `U_t3reader` and the
+  app added to a group:
+
+```json
+"U_t3reader": {
+  "path": "/mnt/ext1/applications/t3reader.app",
+  "title": "T3 Code",
+  "icon": "/mnt/ext1/applications/icons/t3reader.bmp",
+  "focused_icon": "/mnt/ext1/applications/icons/t3reader_f.bmp"
+}
+```
+
+The app is listed in `@General`, so it appears on the first Apps page.
+
 ## What it does now
 
 - Shows a setup page address on the e-reader screen.
@@ -20,8 +56,9 @@ the reader with a T3 Code server and proves the session works.
 
 ## What it does not do yet
 
-- It does not list threads or messages.
+- A thread cannot be opened yet. The list is read-only.
 - It does not start agents or send prompts.
+- Snooze, Settle and Un-Settle are shown but do nothing yet.
 - The relay machine list is read-only. Connecting to a machine through the
   relay needs a DPoP key and the `/v1/environments/:id/connect` call, which is
   not built yet.
@@ -41,7 +78,7 @@ From `pb629-dev`:
 ./scripts/install.sh --serial t3reader/apps/t3reader.app
 ```
 
-Then open **Apps** on the reader and tap `@t3reader`.
+Then open **Apps** on the reader and tap **T3 Code**.
 
 ## Pair
 
