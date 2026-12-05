@@ -1361,6 +1361,15 @@ static void draw_round_rect(int x, int y, int w, int h, int r)
     DrawCircleQuarter(x + w - r, y + h - r, r, ROUND_BOTTOM_RIGHT, 1, BLACK, WHITE);
 }
 
+static void draw_centered(int x, int y, int w, int h, const char *text, ifont *font, int color)
+{
+    SetFont(font, color);
+    int tw = StringWidth(text);
+    int fh = font->height > 0 ? font->height : h;
+    DrawTextRect(x + (w - tw) / 2, y + (h - fh) / 2, tw, fh, text,
+                 ALIGN_LEFT | VALIGN_TOP);
+}
+
 static void draw_card(int index, int y)
 {
     thread_row *r = &threads[index];
@@ -1368,10 +1377,11 @@ static void draw_card(int index, int y)
     draw_round_rect(44, y + 20, 46, 46, 8);
     char ini[8];
     initials(r->project, ini, sizeof(ini));
-    SetFont(font_body, BLACK);
-    DrawTextRect(44, y + 20, 46, 46, ini, ALIGN_CENTER | VALIGN_MIDDLE);
+    draw_centered(44, y + 20, 46, 46, ini, font_body, BLACK);
     SetFont(font_small, DGRAY);
-    DrawTextRect(104, y + 22, 300, 26, r->project, ALIGN_LEFT | VALIGN_TOP);
+    char pfit[140];
+    fit_text(r->project, 420, pfit, sizeof(pfit));
+    DrawTextRect(104, y + 22, 430, 26, pfit, ALIGN_LEFT | VALIGN_TOP);
     char rel[40];
     rel_time(r->updated, rel, sizeof(rel));
     DrawTextRect(540, y + 22, 170, 26, rel, ALIGN_RIGHT | VALIGN_TOP);
@@ -1395,8 +1405,7 @@ static void draw_compact(int index, int y, int undo)
     draw_round_rect(40, y + 7, 36, 36, 7);
     char ini[8];
     initials(r->project, ini, sizeof(ini));
-    SetFont(font_small, BLACK);
-    DrawTextRect(40, y + 7, 36, 36, ini, ALIGN_CENTER | VALIGN_MIDDLE);
+    draw_centered(40, y + 7, 36, 36, ini, font_small, BLACK);
     SetFont(font_body, BLACK);
     char fit[80];
     fit_text(r->title, 380, fit, sizeof(fit));
@@ -1421,7 +1430,8 @@ static void draw_topbar(void)
     draw_round_rect(100, 26, 360, 50, 10);
     draw_icon(IC_SEARCH, 112, 38, 26);
     SetFont(font_body, DGRAY);
-    DrawTextRect(148, 35, 300, 32, "Search for threads", ALIGN_LEFT | VALIGN_TOP);
+    DrawTextRect(148, 26 + (50 - font_body->height) / 2, 300, font_body->height,
+                 "Search for threads", ALIGN_LEFT | VALIGN_TOP);
     draw_icon(IC_FOLDER, 512, 32, 36);
     draw_icon(IC_PEN, 568, 32, 36);
     draw_icon(IC_FUNNEL, 624, 32, 36);
