@@ -126,6 +126,7 @@ static int sec_y[4];
 static int drag_y = -1;
 static char filter_project[64];
 static char filter_label[96];
+static char search_query[96];
 static int card_y[MAX_THREADS];
 static int card_thread[MAX_THREADS];
 static int card_count;
@@ -1495,7 +1496,8 @@ static void draw_topbar(void)
     draw_icon(IC_SEARCH, 112, 38, 26);
     SetFont(font_body, DGRAY);
     DrawTextRect(148, 26 + (50 - font_body->height) / 2, 290, font_body->height,
-                 filter_project[0] ? filter_label : "Search for threads",
+                 search_query[0] ? search_query
+                                 : (filter_project[0] ? filter_label : "Search for threads"),
                  ALIGN_LEFT | VALIGN_TOP);
     draw_icon(filter_project[0] ? IC_FOLDER_OPEN : IC_FOLDER, 512, 32, 36);
     draw_icon(IC_PEN, 574, 32, 36);
@@ -1505,6 +1507,12 @@ static void draw_topbar(void)
 
 static int thread_matches(int i)
 {
+    if (search_query[0]) {
+        if (!strcasestr(threads[i].title, search_query) &&
+            !strcasestr(threads[i].project, search_query) &&
+            !strcasestr(threads[i].machine, search_query))
+            return 0;
+    }
     if (!filter_project[0])
         return 1;
     if (strcmp(filter_project, "__none__") == 0)
@@ -2050,6 +2058,21 @@ static void open_pair_keyboard(void)
                  0, pairing_done);
 }
 
+static char search_buf[96];
+
+static void search_done(char *text)
+{
+    copy_text(search_query, sizeof(search_query), text ? text : "");
+    scroll_y = 0;
+    redraw();
+}
+
+static void open_search_keyboard(void)
+{
+    copy_text(search_buf, sizeof(search_buf), search_query);
+    OpenKeyboard("Search threads", search_buf, sizeof(search_buf) - 1, 0, search_done);
+}
+
 static int inside(int x, int y, int rx, int ry, int rw, int rh)
 {
     return x >= rx && x < rx + rw && y >= ry && y < ry + rh;
@@ -2117,6 +2140,10 @@ static void handle_touch(int x, int y)
         return;
     }
     if (app.status == ST_CONNECTED && app.threads_loaded) {
+        if (inside(x, y, 100, 26, 350, 50)) {
+            open_search_keyboard();
+            return;
+        }
         if (inside(x, y, 512, 32, 36, 36)) {
             app.status = ST_PROJECTS;
             redraw();
