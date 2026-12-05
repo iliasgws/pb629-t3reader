@@ -22,8 +22,10 @@
 
 #include <arpa/inet.h>
 #include <ctype.h>
+#include <fcntl.h>
 #include <ifaddrs.h>
 #include <netinet/in.h>
+#include <poll.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -70,6 +72,7 @@ typedef enum {
     ST_RELAY,
     ST_SETTINGS,
     ST_PROJECTS,
+    ST_THREAD,
     ST_ERROR
 } status_t;
 
@@ -129,6 +132,7 @@ static char filter_label[96];
 static char search_query[96];
 static int card_y[MAX_THREADS];
 static int card_thread[MAX_THREADS];
+static int card_h[MAX_THREADS];
 static int card_count;
 static struct {
     int y;
@@ -140,9 +144,70 @@ static int proj_row_count;
 enum {
     IC_SEARCH, IC_FOLDER, IC_PEN, IC_FUNNEL, IC_SETTINGS, IC_MONITOR,
     IC_ALARM, IC_CHECK, IC_CHEV_D, IC_CHEV_R, IC_UNDO, IC_ARROW_LEFT,
-    IC_REFRESH, IC_CIRCLE_DASHED, IC_FOLDER_OPEN, IC_COUNT
+    IC_REFRESH, IC_CIRCLE_DASHED, IC_FOLDER_OPEN, IC_TERMINAL,
+    IC_ALERT, IC_SEND, IC_BRAIN, IC_COUNT
 };
 static ibitmap *icon_bmps[IC_COUNT];
+static ibitmap *icon_bmps_w[IC_COUNT];
+static ibitmap *icon_bmps_g[IC_COUNT];
+static ibitmap *icon_bmps_lg[IC_COUNT];
+
+/*
+ * One palette for the whole app. The reader can invert the panel; when it
+ * does, the background and foreground swap and the two grays swap too.
+ */
+static int ui_dark;
+#define COL_BG   (ui_dark ? BLACK : WHITE)
+#define COL_FG   (ui_dark ? WHITE : BLACK)
+#define COL_2    (ui_dark ? LGRAY : DGRAY)
+#define COL_LINE (ui_dark ? DGRAY : LGRAY)
+
+/* Thread screen. */
+#define MAX_CHAT_ITEMS 900
+#define CHAT_VIEW_TOP 104
+#define CHAT_VIEW_BOTTOM 872
+#define CHAT_VIEW_H (CHAT_VIEW_BOTTOM - CHAT_VIEW_TOP)
+#define COMPOSER_Y 904
+#define COMPOSER_H 56
+#define CHAT_MAX_BODY (8 * 1024 * 1024)
+
+typedef enum {
+    CK_USER,
+    CK_ASSISTANT,
+    CK_TOOL,
+    CK_FILE,
+    CK_ERROR,
+    CK_NOTICE,
+    CK_REASONING
+} chat_kind;
+
+typedef struct {
+    chat_kind kind;
+    char *text;
+    char *detail;
+    char time[24];
+    char message_id[40];
+    int failed;
+    int expanded;
+    int queued;
+    int height;
+} chat_item;
+
+static chat_item chat_items[MAX_CHAT_ITEMS];
+static int chat_count;
+static int chat_total_h;
+static int chat_scroll;
+static int reason_y[MAX_CHAT_ITEMS];
+static int reason_h[MAX_CHAT_ITEMS];
+static int reason_idx[MAX_CHAT_ITEMS];
+static int reason_count;
+static int chat_state; /* 0 loading, 1 ready, 2 error, 3 empty */
+static char chat_error[240];
+static char chat_status[240];
+static int chat_sending;
+static int list_scroll_saved;
+static thread_row cur_thread;
+static int cur_valid;
 
 /* The setup page runs on a background thread and hands one link to the UI. */
 static volatile int g_link_ready;
@@ -166,6 +231,7 @@ static void pairing_done(char *text);
 static void redraw(void);
 static void config_save(void);
 static void set_error(const char *text, int code);
+static void draw_button(int x, int y, int w, int h, const char *label);
 
 /* ------------------------------------------------------------------ */
 /* Small helpers                                                      */
@@ -716,6 +782,24 @@ static void poll_link(void)
 /* ------------------------------------------------------------------ */
 /* Config                                                             */
 /* ------------------------------------------------------------------ */
+
+/* Follow the reader's own inverted-screen / night setting. No app toggle. */
+static void palette_update(void)
+{
+    iconfig *cfg = GetGlobalConfig();
+    int inverted = 0;
+    int night = 0;
+    if (cfg) {
+        inverted = ReadInt(cfg, "screen_mode_inverted", 0);
+        night = ReadInt(cfg, "night_mode", 0);
+    }
+    ui_dark = (inverted != 0 || night != 0);
+}
+
+static void clear_canvas(void)
+{
+    FillArea(0, 0, ScreenWidth(), ScreenHeight(), COL_BG);
+}
 
 static void config_defaults(void)
 {
@@ -1300,37 +1384,1279 @@ static void fetch_threads(void)
     free(body);
 }
 
+/* ------------------------------------------------------------------ */
+/* Thread transcript                                                  */
+/* ------------------------------------------------------------------ */
+
+static int utf8_step(const char *s)
+{
+    unsigned char c = (unsigned char)*s;
+    if (c < 0x80)
+        return 1;
+    if ((c & 0xe0) == 0xc0)
+        return 2;
+    if ((c & 0xf0) == 0xe0)
+        return 3;
+    if ((c & 0xf8) == 0xf0)
+        return 4;
+    return 1;
+}
+
+typedef void (*line_fn)(void *ctx, const char *line, int index);
+
+/* Wrap UTF-8 text at spaces, and break a word that is wider than the line. */
+static int text_walk(const char *src, ifont *font, int max_w, line_fn fn, void *ctx)
+{
+    if (font)
+        SetFont(font, COL_FG);
+    char line[512];
+    int n = 0;
+    int index = 0;
+    const char *p = src ? src : "";
+    line[0] = 0;
+    for (;;) {
+        if (*p == 0 || *p == '\n') {
+            line[n] = 0;
+            if (fn)
+                fn(ctx, line, index);
+            index++;
+            n = 0;
+            if (*p == 0)
+                break;
+            p++;
+            continue;
+        }
+        int step = utf8_step(p);
+        if (n + step >= (int)sizeof(line) - 1) {
+            line[n] = 0;
+            if (fn)
+                fn(ctx, line, index);
+            index++;
+            n = 0;
+        }
+        memcpy(line + n, p, (size_t)step);
+        n += step;
+        line[n] = 0;
+        if (StringWidth(line) > max_w && n > step) {
+            int cut = -1;
+            for (int i = n - step - 1; i > 0; i--)
+                if (line[i] == ' ') {
+                    cut = i;
+                    break;
+                }
+            if (cut > 0) {
+                line[cut] = 0;
+                if (fn)
+                    fn(ctx, line, index);
+                index++;
+                int rest = n - cut - 1;
+                memmove(line, line + cut + 1, (size_t)rest);
+                n = rest;
+                line[n] = 0;
+            } else {
+                n -= step;
+                line[n] = 0;
+                if (fn)
+                    fn(ctx, line, index);
+                index++;
+                memcpy(line, p, (size_t)step);
+                n = step;
+                line[n] = 0;
+            }
+        }
+        p += step;
+    }
+    return index;
+}
+
+static int text_height(const char *text, ifont *font, int width, int line_h)
+{
+    int lines = text_walk(text, font, width, NULL, NULL);
+    return lines * line_h;
+}
+
+typedef struct {
+    int x, y, width, line_h, limit;
+} draw_text_ctx;
+
+static void draw_line_cb(void *vctx, const char *line, int index)
+{
+    draw_text_ctx *ctx = (draw_text_ctx *)vctx;
+    int y = ctx->y + index * ctx->line_h;
+    if (y >= ctx->limit)
+        return;
+    DrawString(ctx->x, y, line);
+}
+
+static void draw_wrapped(const char *text, ifont *font, int color, int x, int y,
+                         int width, int line_h, int limit)
+{
+    SetFont(font, color);
+    draw_text_ctx ctx = {x, y, width, line_h, limit};
+    text_walk(text, font, width, draw_line_cb, &ctx);
+}
+
+static char *tok_unescape(const char *js, jsmntok_t *tok)
+{
+    if (!tok || tok->type != JSMN_STRING)
+        return NULL;
+    int len = tok->end - tok->start;
+    if (len < 0)
+        return NULL;
+    char *out = (char *)malloc((size_t)len + 1);
+    if (!out)
+        return NULL;
+    int o = 0;
+    for (int i = 0; i < len; i++) {
+        unsigned char c = (unsigned char)js[tok->start + i];
+        if (c != '\\' || i + 1 >= len) {
+            out[o++] = (char)c;
+            continue;
+        }
+        i++;
+        char e = js[tok->start + i];
+        switch (e) {
+        case '"': out[o++] = '"'; break;
+        case '\\': out[o++] = '\\'; break;
+        case '/': out[o++] = '/'; break;
+        case 'b': out[o++] = '\b'; break;
+        case 'f': out[o++] = '\f'; break;
+        case 'n': out[o++] = '\n'; break;
+        case 'r': out[o++] = '\r'; break;
+        case 't': out[o++] = '\t'; break;
+        case 'u': {
+            if (i + 4 >= len)
+                break;
+            char hex[5];
+            memcpy(hex, js + tok->start + i + 1, 4);
+            hex[4] = 0;
+            unsigned cp = (unsigned)strtoul(hex, NULL, 16);
+            i += 4;
+            if (cp >= 0xd800 && cp <= 0xdbff && i + 6 < len &&
+                js[tok->start + i + 1] == '\\' && js[tok->start + i + 2] == 'u') {
+                char hex2[5];
+                memcpy(hex2, js + tok->start + i + 3, 4);
+                hex2[4] = 0;
+                unsigned lo = (unsigned)strtoul(hex2, NULL, 16);
+                if (lo >= 0xdc00 && lo <= 0xdfff) {
+                    cp = 0x10000 + ((cp - 0xd800) << 10) + (lo - 0xdc00);
+                    i += 6;
+                }
+            }
+            if (cp < 0x80) {
+                out[o++] = (char)cp;
+            } else if (cp < 0x800) {
+                out[o++] = (char)(0xc0 | (cp >> 6));
+                out[o++] = (char)(0x80 | (cp & 0x3f));
+            } else if (cp < 0x10000) {
+                out[o++] = (char)(0xe0 | (cp >> 12));
+                out[o++] = (char)(0x80 | ((cp >> 6) & 0x3f));
+                out[o++] = (char)(0x80 | (cp & 0x3f));
+            } else {
+                out[o++] = (char)(0xf0 | (cp >> 18));
+                out[o++] = (char)(0x80 | ((cp >> 12) & 0x3f));
+                out[o++] = (char)(0x80 | ((cp >> 6) & 0x3f));
+                out[o++] = (char)(0x80 | (cp & 0x3f));
+            }
+            break;
+        }
+        default: out[o++] = e; break;
+        }
+    }
+    out[o] = 0;
+    return out;
+}
+
+/* Remove the markers that the e-ink text cannot show as formatting. */
+static void clean_markdown(char *s)
+{
+    char *r = s;
+    char *w = s;
+    int line_start = 1;
+    while (*r) {
+        if (line_start && *r == '#') {
+            while (*r == '#')
+                r++;
+            if (*r == ' ')
+                r++;
+            line_start = 0;
+            continue;
+        }
+        if (r[0] == '*' && r[1] == '*') {
+            r += 2;
+            continue;
+        }
+        if (r[0] == '_' && r[1] == '_') {
+            r += 2;
+            continue;
+        }
+        if (*r == '`') {
+            r++;
+            continue;
+        }
+        *w++ = *r;
+        if (*r == '\n')
+            line_start = 1;
+        else if (*r != ' ' && *r != '\t' && *r != '\r')
+            line_start = 0;
+        r++;
+    }
+    *w = 0;
+}
+
+static void chat_clear(void)
+{
+    for (int i = 0; i < chat_count; i++) {
+        free(chat_items[i].text);
+        free(chat_items[i].detail);
+    }
+    chat_count = 0;
+    chat_total_h = 0;
+    chat_scroll = 0;
+}
+
+static int chat_max_scroll(void)
+{
+    int max = chat_total_h - CHAT_VIEW_H;
+    return max > 0 ? max : 0;
+}
+
+static void chat_scroll_by(int dy)
+{
+    chat_scroll += dy;
+    int max = chat_max_scroll();
+    if (chat_scroll > max)
+        chat_scroll = max;
+    if (chat_scroll < 0)
+        chat_scroll = 0;
+}
+
+static void chat_measure_item(chat_item *item)
+{
+    if (item->kind == CK_USER) {
+        int h = text_height(item->text, font_body, 566, 30);
+        item->height = 10 + 22 + 4 + h + 12;
+    } else if (item->kind == CK_ASSISTANT) {
+        int h = text_height(item->text, font_body, 660, 30);
+        item->height = 24 + h + 8;
+    } else if (item->kind == CK_TOOL) {
+        item->height = item->failed ? 54 : 34;
+    } else if (item->kind == CK_FILE) {
+        item->height = 34;
+    } else if (item->kind == CK_ERROR) {
+        int h = text_height(item->text, font_body, 620, 28);
+        item->height = 12 + 26 + h + 12;
+    } else if (item->kind == CK_REASONING) {
+        if (!item->expanded) {
+            item->height = 34;
+        } else {
+            int h = text_height(item->text, font_small, 650, 24);
+            item->height = 34 + h + 10;
+        }
+    } else {
+        int h = text_height(item->text, font_small, 660, 24);
+        item->height = 10 + h;
+    }
+}
+
+static void chat_recalc(void)
+{
+    chat_total_h = 20;
+    for (int i = 0; i < chat_count; i++) {
+        chat_measure_item(&chat_items[i]);
+        chat_total_h += chat_items[i].height + 6;
+    }
+    int max = chat_max_scroll();
+    if (chat_scroll > max)
+        chat_scroll = max;
+    if (chat_scroll < 0)
+        chat_scroll = 0;
+}
+
+static int chat_add(chat_kind kind, char *text, char *detail, char *time, int failed);
+
+/*
+ * A follow-up sent while a turn runs is accepted at once but reaches the
+ * transcript a moment later. Show the acknowledged text as Queued until the
+ * real transcript item arrives.
+ */
+static void chat_ensure_queued(const char *text, const char *message_id)
+{
+    for (int i = 0; i < chat_count; i++) {
+        if (message_id[0] && strcmp(chat_items[i].message_id, message_id) == 0)
+            return;
+    }
+    char *copy = strdup(text);
+    if (!copy)
+        return;
+    int before = chat_count;
+    if (!chat_add(CK_USER, copy, NULL, "", 0))
+        return;
+    chat_items[before].queued = 1;
+    copy_text(chat_items[before].message_id, sizeof(chat_items[before].message_id),
+              message_id);
+    if (chat_state == 3)
+        chat_state = 1;
+    chat_recalc();
+    chat_scroll = chat_max_scroll();
+}
+
+static int chat_add(chat_kind kind, char *text, char *detail, char *time, int failed)
+{
+    if (!text || !text[0]) {
+        free(text);
+        free(detail);
+        return 0;
+    }
+    if (chat_count >= MAX_CHAT_ITEMS) {
+        free(text);
+        free(detail);
+        return 0;
+    }
+    chat_item *item = &chat_items[chat_count];
+    memset(item, 0, sizeof(*item));
+    item->kind = kind;
+    item->text = text;
+    item->detail = detail;
+    item->failed = failed;
+    if (time)
+        copy_text(item->time, sizeof(item->time), time);
+    chat_count++;
+    return 1;
+}
+
+static char *first_line(const char *s)
+{
+    if (!s)
+        return NULL;
+    size_t n = strcspn(s, "\r\n");
+    if (n > 180)
+        n = 180;
+    char *out = (char *)malloc(n + 1);
+    if (!out)
+        return NULL;
+    memcpy(out, s, n);
+    out[n] = 0;
+    return out;
+}
+
+static void item_time_text(const char *js, jsmntok_t *t, int n, int obj, char *out,
+                           size_t size)
+{
+    out[0] = 0;
+    jsmntok_t *ts = obj_get(js, t, n, obj, "completedAt");
+    if (!ts || ts->type != JSMN_STRING)
+        ts = obj_get(js, t, n, obj, "startedAt");
+    if (!ts || ts->type != JSMN_STRING)
+        ts = obj_get(js, t, n, obj, "updatedAt");
+    char iso[48];
+    if (tok_str(js, ts, iso, sizeof(iso)) && iso[0])
+        rel_time(iso, out, size);
+}
+
+static void parse_chat_item(const char *js, jsmntok_t *t, int n, int obj)
+{
+    jsmntok_t *ty = obj_get(js, t, n, obj, "type");
+    char type[40];
+    if (!tok_str(js, ty, type, sizeof(type)))
+        return;
+
+    char time[24];
+    item_time_text(js, t, n, obj, time, sizeof(time));
+
+    if (strcmp(type, "user_message") == 0 || strcmp(type, "assistant_message") == 0) {
+        char *text = tok_unescape(js, obj_get(js, t, n, obj, "text"));
+        if (!text)
+            return;
+        chat_kind kind = type[0] == 'u' ? CK_USER : CK_ASSISTANT;
+        if (kind == CK_ASSISTANT)
+            clean_markdown(text);
+        int before = chat_count;
+        chat_add(kind, text, NULL, time, 0);
+        if (kind == CK_USER && chat_count > before)
+            tok_str(js, obj_get(js, t, n, obj, "messageId"),
+                    chat_items[before].message_id,
+                    sizeof(chat_items[before].message_id));
+        return;
+    }
+
+    if (strcmp(type, "command_execution") == 0) {
+        char *label = tok_unescape(js, obj_get(js, t, n, obj, "title"));
+        if (!label || !label[0]) {
+            free(label);
+            label = first_line(tok_unescape(js, obj_get(js, t, n, obj, "input")));
+        }
+        if (!label || !label[0]) {
+            free(label);
+            return;
+        }
+        if (label[0] == '-' || label[0] == '$')
+            ; /* keep the command text as it is */
+        int failed = 0;
+        jsmntok_t *fail = obj_get(js, t, n, obj, "outputIndicatesFailure");
+        if (fail && fail->type == JSMN_PRIMITIVE &&
+            (fail->end - fail->start) == 4 && strncmp(js + fail->start, "true", 4) == 0)
+            failed = 1;
+        jsmntok_t *exit_code = obj_get(js, t, n, obj, "exitCode");
+        if (exit_code && exit_code->type == JSMN_PRIMITIVE) {
+            char buf[16];
+            tok_str(js, exit_code, buf, sizeof(buf));
+            if (buf[0] && atoi(buf) != 0)
+                failed = 1;
+        }
+        char *detail = NULL;
+        if (failed)
+            detail = first_line(tok_unescape(js, obj_get(js, t, n, obj, "output")));
+        chat_add(CK_TOOL, label, detail, time, failed);
+        return;
+    }
+
+    if (strcmp(type, "dynamic_tool") == 0) {
+        char *name = tok_unescape(js, obj_get(js, t, n, obj, "toolName"));
+        char *label;
+        if (name && name[0]) {
+            if (strcmp(name, "execute") == 0) {
+                free(name);
+                label = strdup("Ran a tool");
+            } else {
+                size_t len = strlen(name) + 8;
+                label = (char *)malloc(len);
+                if (label)
+                    snprintf(label, len, "%s tool", name);
+                free(name);
+            }
+        } else {
+            free(name);
+            label = strdup("Tool call");
+        }
+        if (label)
+            chat_add(CK_TOOL, label, NULL, time, 0);
+        return;
+    }
+
+    if (strcmp(type, "file_change") == 0) {
+        char *file = tok_unescape(js, obj_get(js, t, n, obj, "fileName"));
+        if (!file || !file[0]) {
+            free(file);
+            return;
+        }
+        size_t len = strlen(file) + 12;
+        char *label = (char *)malloc(len);
+        if (label)
+            snprintf(label, len, "Edited %s", file);
+        free(file);
+        char detail[48] = "";
+        jsmntok_t *add = obj_get(js, t, n, obj, "additions");
+        jsmntok_t *del = obj_get(js, t, n, obj, "deletions");
+        char ab[16] = "", db[16] = "";
+        tok_str(js, add, ab, sizeof(ab));
+        tok_str(js, del, db, sizeof(db));
+        if (ab[0] || db[0])
+            snprintf(detail, sizeof(detail), "+%s -%s", ab[0] ? ab : "0", db[0] ? db : "0");
+        chat_add(CK_FILE, label, detail[0] ? strdup(detail) : NULL, time, 0);
+        return;
+    }
+
+    if (strcmp(type, "error") == 0) {
+        jsmntok_t *failure = obj_get(js, t, n, obj, "failure");
+        char *text = NULL;
+        if (failure && failure->type == JSMN_OBJECT)
+            text = tok_unescape(js, obj_get(js, t, n, (int)(failure - t), "message"));
+        if (!text || !text[0]) {
+            free(text);
+            text = strdup("The agent reported an error.");
+        }
+        chat_add(CK_ERROR, text, NULL, time, 1);
+        return;
+    }
+
+    if (strcmp(type, "system_notice") == 0 || strcmp(type, "notification") == 0) {
+        jsmntok_t *msg = obj_get(js, t, n, obj, "message");
+        if (!msg || msg->type != JSMN_STRING)
+            msg = obj_get(js, t, n, obj, "summary");
+        char *text = tok_unescape(js, msg);
+        if (text)
+            chat_add(CK_NOTICE, text, NULL, time, 0);
+        return;
+    }
+
+    if (strcmp(type, "run_interrupt_request") == 0 ||
+        strcmp(type, "run_interrupt_result") == 0) {
+        char *text = tok_unescape(js, obj_get(js, t, n, obj, "message"));
+        if (text)
+            chat_add(CK_NOTICE, text, NULL, time, 0);
+        return;
+    }
+
+    if (strcmp(type, "web_search") == 0 || strcmp(type, "file_search") == 0) {
+        jsmntok_t *patterns = obj_get(js, t, n, obj, "patterns");
+        char *what = NULL;
+        if (patterns && patterns->type == JSMN_ARRAY) {
+            jsmntok_t *first = patterns + 1;
+            if (first->type == JSMN_STRING)
+                what = tok_unescape(js, first);
+        }
+        if (!what)
+            what = tok_unescape(js, obj_get(js, t, n, obj, "pattern"));
+        size_t len = strlen(what ? what : "") + 32;
+        char *label = (char *)malloc(len);
+        if (label)
+            snprintf(label, len, "%s %s",
+                     type[0] == 'w' ? "Searched the web for" : "Searched files for",
+                     what && what[0] ? what : "text");
+        free(what);
+        if (label)
+            chat_add(CK_TOOL, label, NULL, time, 0);
+        return;
+    }
+
+    if (strcmp(type, "proposed_plan") == 0) {
+        char *text = tok_unescape(js, obj_get(js, t, n, obj, "markdown"));
+        if (text) {
+            clean_markdown(text);
+            chat_add(CK_ASSISTANT, text, NULL, time, 0);
+        }
+        return;
+    }
+
+    if (strcmp(type, "reasoning") == 0) {
+        char *text = tok_unescape(js, obj_get(js, t, n, obj, "text"));
+        if (!text)
+            return;
+        if (strlen(text) > 4000) {
+            text[3997] = 0;
+            strcat(text, "...");
+        }
+        chat_add(CK_REASONING, text, NULL, time, 0);
+        return;
+    }
+}
+
+static int http_get_thread(const char *url, char *out, size_t cap)
+{
+    CURL *curl = curl_easy_init();
+    if (!curl)
+        return -1;
+    out[0] = 0;
+    struct curl_slist *headers = NULL;
+    headers = curl_slist_append(headers, "Accept: application/json");
+    headers = curl_slist_append(headers, "x-t3-orchestration-protocol: 2");
+    char auth[1300];
+    snprintf(auth, sizeof(auth), "Authorization: Bearer %s", app.token);
+    headers = curl_slist_append(headers, auth);
+    if (app.gate_name[0] && app.gate_value[0]) {
+        char gate[400];
+        snprintf(gate, sizeof(gate), "%s: %s", app.gate_name, app.gate_value);
+        headers = curl_slist_append(headers, gate);
+    }
+    big_sink sink = {out, cap, 0};
+    curl_easy_setopt(curl, CURLOPT_URL, url);
+    curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
+    curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 10L);
+    curl_easy_setopt(curl, CURLOPT_TIMEOUT, 60L);
+    curl_easy_setopt(curl, CURLOPT_USERAGENT, "t3reader-pb629/0.3");
+    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, big_write);
+    curl_easy_setopt(curl, CURLOPT_WRITEDATA, &sink);
+    curl_easy_setopt(curl, CURLOPT_CAINFO, CA_BUNDLE);
+    CURLcode rc = curl_easy_perform(curl);
+    long code = 0;
+    curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &code);
+    curl_slist_free_all(headers);
+    curl_easy_cleanup(curl);
+    return rc == CURLE_OK ? (int)code : -(int)rc;
+}
+
+static int http_post_api(const char *url, const char *body, char *out, size_t cap)
+{
+    CURL *curl = curl_easy_init();
+    if (!curl)
+        return -1;
+    out[0] = 0;
+    struct curl_slist *headers = NULL;
+    headers = curl_slist_append(headers, "Accept: application/json");
+    headers = curl_slist_append(headers, "Content-Type: application/json");
+    headers = curl_slist_append(headers, "x-t3-orchestration-protocol: 2");
+    char auth[1300];
+    snprintf(auth, sizeof(auth), "Authorization: Bearer %s", app.token);
+    headers = curl_slist_append(headers, auth);
+    if (app.gate_name[0] && app.gate_value[0]) {
+        char gate[400];
+        snprintf(gate, sizeof(gate), "%s: %s", app.gate_name, app.gate_value);
+        headers = curl_slist_append(headers, gate);
+    }
+    big_sink sink = {out, cap, 0};
+    curl_easy_setopt(curl, CURLOPT_URL, url);
+    curl_easy_setopt(curl, CURLOPT_POST, 1L);
+    curl_easy_setopt(curl, CURLOPT_POSTFIELDS, body ? body : "");
+    curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE, (long)(body ? strlen(body) : 0));
+    curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
+    curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 8L);
+    curl_easy_setopt(curl, CURLOPT_TIMEOUT, 20L);
+    curl_easy_setopt(curl, CURLOPT_USERAGENT, "t3reader-pb629/0.3");
+    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, big_write);
+    curl_easy_setopt(curl, CURLOPT_WRITEDATA, &sink);
+    curl_easy_setopt(curl, CURLOPT_CAINFO, CA_BUNDLE);
+    CURLcode rc = curl_easy_perform(curl);
+    long code = 0;
+    curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &code);
+    curl_slist_free_all(headers);
+    curl_easy_cleanup(curl);
+    return rc == CURLE_OK ? (int)code : -(int)rc;
+}
+
+static void fetch_transcript(const char *thread_id)
+{
+    chat_clear();
+    chat_state = 0;
+    chat_error[0] = 0;
+    chat_status[0] = 0;
+    redraw();
+
+    if (!app.base[0] || !app.token[0] || !thread_id[0]) {
+        chat_state = 2;
+        copy_text(chat_error, sizeof(chat_error), "No server is saved on this reader.");
+        redraw();
+        return;
+    }
+
+    char url[600];
+    snprintf(url, sizeof(url), "%s/api/orchestration/threads/%s/transcript", app.base,
+             thread_id);
+    char *body = (char *)malloc(CHAT_MAX_BODY);
+    if (!body) {
+        chat_state = 2;
+        copy_text(chat_error, sizeof(chat_error), "Not enough memory for this thread.");
+        redraw();
+        return;
+    }
+    int code = http_get_thread(url, body, CHAT_MAX_BODY);
+    if (code != 200) {
+        free(body);
+        chat_state = 2;
+        if (code < 0)
+            snprintf(chat_error, sizeof(chat_error),
+                     "No network to the server (error %d).", -code);
+        else
+            snprintf(chat_error, sizeof(chat_error),
+                     "The server could not send this thread (HTTP %d).", code);
+        redraw();
+        return;
+    }
+
+    const int max_tokens = 400000;
+    jsmntok_t *t = (jsmntok_t *)malloc(sizeof(jsmntok_t) * (size_t)max_tokens);
+    if (!t) {
+        free(body);
+        chat_state = 2;
+        copy_text(chat_error, sizeof(chat_error), "Not enough memory for this thread.");
+        redraw();
+        return;
+    }
+    jsmn_parser parser;
+    jsmn_init(&parser);
+    int n = jsmn_parse(&parser, body, strlen(body), t, max_tokens);
+    if (n < 1) {
+        free(t);
+        free(body);
+        chat_state = 2;
+        copy_text(chat_error, sizeof(chat_error), "The server sent a transcript the reader cannot read.");
+        redraw();
+        return;
+    }
+
+    jsmntok_t *items = top_key(body, t, n, "items");
+    if (items && items->type == JSMN_ARRAY) {
+        int ai = (int)(items - t);
+        for (int i = ai + 1; i < n && t[i].start < items->end; i++) {
+            if (t[i].parent != ai || t[i].type != JSMN_OBJECT)
+                continue;
+            jsmntok_t *inside = obj_get(body, t, n, i, "item");
+            if (!inside || inside->type != JSMN_OBJECT)
+                continue;
+            parse_chat_item(body, t, n, (int)(inside - t));
+        }
+    }
+    free(t);
+    free(body);
+
+    chat_recalc();
+    if (chat_count == 0) {
+        chat_state = 3;
+    } else {
+        chat_state = 1;
+        chat_scroll = chat_max_scroll();
+    }
+    redraw();
+}
+
+static void make_uuid(char *out)
+{
+    unsigned char b[16];
+    int ok = 0;
+    FILE *f = fopen("/dev/urandom", "rb");
+    if (f) {
+        ok = fread(b, 1, sizeof(b), f) == sizeof(b);
+        fclose(f);
+    }
+    if (!ok) {
+        unsigned long seed = (unsigned long)time(NULL) ^ (unsigned long)getpid();
+        for (int i = 0; i < 16; i++)
+            b[i] = (unsigned char)(seed >> ((i % 8) * 8));
+    }
+    b[6] = (unsigned char)((b[6] & 0x0f) | 0x40);
+    b[8] = (unsigned char)((b[8] & 0x3f) | 0x80);
+    snprintf(out, 37,
+             "%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-%02x%02x%02x%02x%02x%02x",
+             b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10],
+             b[11], b[12], b[13], b[14], b[15]);
+}
+
+static void random_bytes(unsigned char *out, size_t n)
+{
+    size_t got = 0;
+    FILE *f = fopen("/dev/urandom", "rb");
+    if (f) {
+        got = fread(out, 1, n, f);
+        fclose(f);
+    }
+    for (size_t i = got; i < n; i++)
+        out[i] = (unsigned char)(time(NULL) * 31 + (long)i * 97 + getpid());
+}
+
+static int ws_wait(CURL *curl, short events, int ms)
+{
+    curl_socket_t sock = CURL_SOCKET_BAD;
+    curl_easy_getinfo(curl, CURLINFO_ACTIVESOCKET, &sock);
+    if (sock == CURL_SOCKET_BAD)
+        return 0;
+    struct pollfd pfd;
+    pfd.fd = sock;
+    pfd.events = events;
+    pfd.revents = 0;
+    return poll(&pfd, 1, ms) > 0;
+}
+
+static int ws_raw_send(CURL *curl, const void *data, size_t len)
+{
+    const char *p = (const char *)data;
+    size_t off = 0;
+    time_t deadline = time(NULL) + 15;
+    while (off < len) {
+        size_t sent = 0;
+        CURLcode rc = curl_easy_send(curl, p + off, len - off, &sent);
+        if (rc == CURLE_AGAIN) {
+            if (time(NULL) >= deadline)
+                return 0;
+            ws_wait(curl, POLLOUT, 500);
+            continue;
+        }
+        if (rc != CURLE_OK || sent == 0)
+            return 0;
+        off += sent;
+    }
+    return 1;
+}
+
+/* -1 = nothing yet, 0 = closed or error, 1 = bytes received. */
+static int ws_raw_recv(CURL *curl, char *buf, size_t cap, size_t *got, int wait_ms)
+{
+    *got = 0;
+    if (!ws_wait(curl, POLLIN, wait_ms))
+        return -1;
+    CURLcode rc = curl_easy_recv(curl, buf, cap, got);
+    if (rc == CURLE_AGAIN)
+        return -1;
+    if (rc != CURLE_OK)
+        return 0;
+    return *got > 0 ? 1 : 0;
+}
+
+/* A client frame must be masked. Control frames use the same form. */
+static int ws_send_frame(CURL *curl, int opcode, const char *payload, size_t len)
+{
+    unsigned char hdr[14];
+    int h = 0;
+    hdr[h++] = (unsigned char)(0x80 | opcode);
+    if (len < 126) {
+        hdr[h++] = (unsigned char)(0x80 | len);
+    } else if (len <= 65535) {
+        hdr[h++] = (unsigned char)(0x80 | 126);
+        hdr[h++] = (unsigned char)((len >> 8) & 0xff);
+        hdr[h++] = (unsigned char)(len & 0xff);
+    } else {
+        hdr[h++] = (unsigned char)(0x80 | 127);
+        for (int i = 7; i >= 0; i--)
+            hdr[h++] = (unsigned char)((len >> (i * 8)) & 0xff);
+    }
+    unsigned char mask[4];
+    random_bytes(mask, 4);
+    memcpy(hdr + h, mask, 4);
+    h += 4;
+    unsigned char *buf = (unsigned char *)malloc(h + len);
+    if (!buf)
+        return 0;
+    memcpy(buf, hdr, (size_t)h);
+    for (size_t i = 0; i < len; i++)
+        buf[h + i] = (unsigned char)payload[i] ^ mask[i & 3];
+    int ok = ws_raw_send(curl, buf, (size_t)h + len);
+    free(buf);
+    return ok;
+}
+
+/*
+ * The device libcurl is built without the ws/wss protocols. It does speak
+ * HTTPS, so open a TLS connection with CONNECT_ONLY and do the WebSocket
+ * upgrade and framing here.
+ */
+static int ws_open(CURL *curl, const char *host, const char *path, char *err,
+                   size_t err_size)
+{
+    char url[4600];
+    snprintf(url, sizeof(url), "%s%s", app.base, path);
+    struct curl_slist *headers = NULL;
+    headers = curl_slist_append(headers, "User-Agent: t3reader-pb629/0.4");
+    if (app.gate_name[0] && app.gate_value[0]) {
+        char gate[400];
+        snprintf(gate, sizeof(gate), "%s: %s", app.gate_name, app.gate_value);
+        headers = curl_slist_append(headers, gate);
+    }
+    curl_easy_setopt(curl, CURLOPT_URL, url);
+    curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
+    curl_easy_setopt(curl, CURLOPT_CONNECT_ONLY, 1L);
+    curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 10L);
+    curl_easy_setopt(curl, CURLOPT_TIMEOUT, 30L);
+    curl_easy_setopt(curl, CURLOPT_CAINFO, CA_BUNDLE);
+    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 1L);
+    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 2L);
+    curl_easy_setopt(curl, CURLOPT_HTTP_VERSION, CURL_HTTP_VERSION_1_1);
+    curl_easy_setopt(curl, CURLOPT_SSL_ENABLE_ALPN, 0L);
+    CURLcode rc = curl_easy_perform(curl);
+    curl_slist_free_all(headers);
+    if (rc != CURLE_OK) {
+        snprintf(err, err_size, "could not connect to the server (%s)",
+                 curl_easy_strerror(rc));
+        return 0;
+    }
+
+    unsigned char keyraw[16];
+    random_bytes(keyraw, sizeof(keyraw));
+    char key[32];
+    base64_encode(keyraw, (int)sizeof(keyraw), key);
+    char req[8192];
+    int n = snprintf(req, sizeof(req),
+                     "GET %s HTTP/1.1\r\n"
+                     "Host: %s\r\n"
+                     "Upgrade: websocket\r\n"
+                     "Connection: Upgrade\r\n"
+                     "Sec-WebSocket-Key: %s\r\n"
+                     "Sec-WebSocket-Version: 13\r\n",
+                     path, host, key);
+    if (app.gate_name[0] && app.gate_value[0] && n > 0 && n < (int)sizeof(req))
+        n += snprintf(req + n, sizeof(req) - (size_t)n, "%s: %s\r\n",
+                      app.gate_name, app.gate_value);
+    if (n <= 0 || n >= (int)sizeof(req) - 3) {
+        copy_text(err, err_size, "the WebSocket request is too long");
+        return 0;
+    }
+    n += snprintf(req + n, sizeof(req) - (size_t)n, "\r\n");
+    if (!ws_raw_send(curl, req, (size_t)n)) {
+        copy_text(err, err_size, "the WebSocket request did not leave the reader");
+        return 0;
+    }
+
+    char resp[8192];
+    size_t used = 0;
+    resp[0] = 0;
+    int status_ok = 0;
+    time_t deadline = time(NULL) + 12;
+    while (time(NULL) < deadline) {
+        char *hend = strstr(resp, "\r\n\r\n");
+        if (hend) {
+            status_ok = (strncmp(resp, "HTTP/1.", 7) == 0 && strstr(resp, " 101 ") != NULL);
+            if (!status_ok) {
+                char line[120];
+                size_t l = 0;
+                while (l + 1 < sizeof(line) && resp[l] && resp[l] != '\r' && resp[l] != '\n') {
+                    line[l] = resp[l];
+                    l++;
+                }
+                line[l] = 0;
+                snprintf(err, err_size, "the server refused the socket (%s)", line);
+                return 0;
+            }
+            break;
+        }
+        if (used + 1 >= sizeof(resp)) {
+            copy_text(err, err_size, "the WebSocket answer is too long");
+            return 0;
+        }
+        size_t got = 0;
+        int r = ws_raw_recv(curl, resp + used, sizeof(resp) - used - 1, &got, 1000);
+        if (r < 0)
+            continue;
+        if (r == 0) {
+            copy_text(err, err_size, "the server closed the socket during the upgrade");
+            return 0;
+        }
+        used += got;
+        resp[used] = 0;
+    }
+    if (!status_ok) {
+        copy_text(err, err_size, "the server did not answer the WebSocket upgrade");
+        return 0;
+    }
+
+    /* Bytes after the header are already WebSocket frames. */
+    char *hend = strstr(resp, "\r\n\r\n");
+    size_t prelen = used - (size_t)(hend + 4 - resp);
+    if (prelen) {
+        /* Keep them in the caller's read buffer through a small static handoff. */
+        memmove(resp, hend + 4, prelen);
+        resp[prelen] = 0;
+        used = prelen;
+    } else {
+        used = 0;
+    }
+    /* A short upgrade answer cannot carry a whole Exit here, so drop stray bytes. */
+    (void)used;
+    return 1;
+}
+
+/* A one-shot WebSocket call: ticket, TLS upgrade, dispatch, read the Exit. */
+static int ws_dispatch_message(const char *thread_id, const char *text, char *message_id,
+                               size_t message_id_size, char *err, size_t err_size)
+{
+    message_id[0] = 0;
+    err[0] = 0;
+    char request[8192];
+    char *out = (char *)malloc(65536);
+    if (!out) {
+        copy_text(err, err_size, "not enough memory");
+        return 0;
+    }
+    char url[520];
+    snprintf(url, sizeof(url), "%s/api/auth/websocket-ticket/rpc", app.base);
+    int code = http_post_api(url, "", out, 65536);
+    if (code != 200) {
+        free(out);
+        if (code < 0)
+            snprintf(err, err_size, "could not get a WebSocket ticket (error %d)", -code);
+        else
+            snprintf(err, err_size, "could not get a WebSocket ticket (HTTP %d)", code);
+        return 0;
+    }
+    jsmntok_t tokens[512];
+    int count = json_parse(out, tokens);
+    char ticket[1200] = "";
+    if (count > 0)
+        json_string(out, tokens, count, "ticket", ticket, sizeof(ticket));
+    free(out);
+    if (!ticket[0]) {
+        copy_text(err, err_size, "the server sent no WebSocket ticket");
+        return 0;
+    }
+
+    char host[520];
+    const char *p = app.base;
+    if (strncmp(p, "https://", 8) == 0)
+        p += 8;
+    else if (strncmp(p, "http://", 7) == 0)
+        p += 7;
+    snprintf(host, sizeof(host), "%s", p);
+    for (char *q = host; *q; q++)
+        if (*q == '/') {
+            *q = 0;
+            break;
+        }
+    char enc_ticket[3600];
+    if (!url_encode(ticket, enc_ticket, sizeof(enc_ticket))) {
+        copy_text(err, err_size, "the WebSocket ticket is too long");
+        return 0;
+    }
+    char path[4600];
+    snprintf(path, sizeof(path), "/ws?orchestrationProtocol=2&wsTicket=%s", enc_ticket);
+
+    CURL *curl = curl_easy_init();
+    if (!curl) {
+        copy_text(err, err_size, "could not start the WebSocket");
+        return 0;
+    }
+    if (!ws_open(curl, host, path, err, err_size)) {
+        curl_easy_cleanup(curl);
+        return 0;
+    }
+
+    char command_id[40], new_message_id[40];
+    make_uuid(command_id);
+    make_uuid(new_message_id);
+    copy_text(message_id, message_id_size, new_message_id);
+    size_t esc_size = strlen(text) * 6 + 256;
+    char *escaped = (char *)malloc(esc_size);
+    if (!escaped) {
+        snprintf(err, err_size, "not enough memory");
+        curl_easy_cleanup(curl);
+        return 0;
+    }
+    json_escape(text, escaped, esc_size);
+    snprintf(request, sizeof(request),
+             "{\"_tag\":\"Request\",\"id\":\"1\","
+             "\"tag\":\"orchestration.dispatchCommand\",\"payload\":{"
+             "\"type\":\"message.dispatch\",\"commandId\":\"%s\","
+             "\"createdBy\":\"user\",\"creationSource\":\"mobile\","
+             "\"threadId\":\"%s\",\"messageId\":\"%s\",\"text\":\"%s\","
+             "\"attachments\":[],\"dispatchMode\":{\"type\":\"start_immediately\"}},"
+             "\"headers\":[]}",
+             command_id, thread_id, new_message_id, escaped);
+    free(escaped);
+
+    if (!ws_send_frame(curl, 1, request, strlen(request))) {
+        snprintf(err, err_size, "the message did not leave the reader");
+        curl_easy_cleanup(curl);
+        return 0;
+    }
+
+    char rbuf[65536];
+    char accum[65536];
+    size_t used = 0;
+    size_t accum_len = 0;
+    int success = 0;
+    int answered = 0;
+    time_t deadline = time(NULL) + 25;
+    while (!answered && time(NULL) < deadline) {
+        int progress = 1;
+        while (progress && !answered) {
+            progress = 0;
+            if (used < 2)
+                break;
+            unsigned char b0 = (unsigned char)rbuf[0];
+            unsigned char b1 = (unsigned char)rbuf[1];
+            int fin = b0 & 0x80;
+            int opcode = b0 & 0x0f;
+            size_t len = b1 & 0x7f;
+            size_t h = 2;
+            if (len == 126) {
+                if (used < 4)
+                    break;
+                len = ((size_t)(unsigned char)rbuf[2] << 8) | (unsigned char)rbuf[3];
+                h = 4;
+            } else if (len == 127) {
+                if (used < 10)
+                    break;
+                len = 0;
+                for (int i = 0; i < 8; i++)
+                    len = (len << 8) | (unsigned char)rbuf[2 + i];
+                h = 10;
+            }
+            if (b1 & 0x80) {
+                if (used < h + 4)
+                    break;
+                h += 4;
+            }
+            if (len > sizeof(rbuf) || used < h + len)
+                break;
+            unsigned char *pay = (unsigned char *)rbuf + h;
+            if (opcode == 9) {
+                ws_send_frame(curl, 10, (const char *)pay, len);
+            } else if (opcode == 8) {
+                answered = 1;
+                copy_text(err, err_size, "the server closed the socket");
+            } else if (opcode == 1 || opcode == 0) {
+                if (accum_len + len < sizeof(accum)) {
+                    memcpy(accum + accum_len, pay, len);
+                    accum_len += len;
+                    accum[accum_len] = 0;
+                }
+                if (fin) {
+                    if (strstr(accum, "\"Exit\"") &&
+                        strstr(accum, "\"requestId\":\"1\"")) {
+                        answered = 1;
+                        if (strstr(accum, "\"exit\":{\"_tag\":\"Success\"")) {
+                            success = 1;
+                        } else {
+                            jsmntok_t et[2048];
+                            int ec = json_parse(accum, et);
+                            char msg[200] = "";
+                            if (ec > 0)
+                                json_string(accum, et, ec, "message", msg, sizeof(msg));
+                            if (msg[0])
+                                snprintf(err, err_size, "%s", msg);
+                            else
+                                copy_text(err, err_size, "the server refused the message");
+                        }
+                    }
+                    accum_len = 0;
+                }
+            }
+            memmove(rbuf, rbuf + h + len, used - (h + len));
+            used -= h + len;
+            progress = 1;
+        }
+        if (answered)
+            break;
+        if (used > sizeof(rbuf) - 8192) {
+            copy_text(err, err_size, "the socket reply is too long");
+            break;
+        }
+        size_t got = 0;
+        int r = ws_raw_recv(curl, rbuf + used, sizeof(rbuf) - used, &got, 1000);
+        if (r < 0)
+            continue;
+        if (r == 0) {
+            copy_text(err, err_size, "the server closed the socket");
+            break;
+        }
+        used += got;
+    }
+    if (!answered && !err[0])
+        copy_text(err, err_size, "the server did not answer in time");
+    ws_send_frame(curl, 8, "", 0);
+    curl_easy_cleanup(curl);
+
+    if (success)
+        return 1;
+    if (!err[0])
+        copy_text(err, err_size, "the server did not accept the message");
+    return 0;
+}
+
+static void close_thread(void)
+{
+    chat_clear();
+    chat_error[0] = 0;
+    chat_status[0] = 0;
+    chat_sending = 0;
+    app.status = ST_CONNECTED;
+    scroll_y = list_scroll_saved;
+    redraw();
+}
+
+static void open_thread(int index)
+{
+    if (index < 0 || index >= thread_count)
+        return;
+    cur_thread = threads[index];
+    cur_valid = 1;
+    list_scroll_saved = scroll_y;
+    chat_scroll = 0;
+    app.status = ST_THREAD;
+    fetch_transcript(cur_thread.id);
+}
+
+static void composer_done(char *text)
+{
+    if (app.status != ST_THREAD)
+        return;
+    if (!text || !text[0]) {
+        redraw();
+        return;
+    }
+    chat_sending = 1;
+    copy_text(chat_status, sizeof(chat_status), "Sending your message...");
+    redraw();
+
+    char err[220];
+    char mid[40] = "";
+    int ok = ws_dispatch_message(cur_thread.id, text, mid, sizeof(mid), err, sizeof(err));
+    chat_sending = 0;
+    if (ok) {
+        copy_text(chat_status, sizeof(chat_status),
+                  "Sent. The server is adding it to the thread...");
+        redraw();
+        /* The turn queue records the message a moment after the reply. */
+        sleep(2);
+        fetch_transcript(cur_thread.id);
+        int queued = 0;
+        if (chat_state == 1 || chat_state == 3) {
+            int found = 0;
+            for (int i = 0; i < chat_count; i++) {
+                if (mid[0] && strcmp(chat_items[i].message_id, mid) == 0) {
+                    found = 1;
+                    break;
+                }
+            }
+            if (!found) {
+                chat_ensure_queued(text, mid);
+                queued = 1;
+            }
+        }
+        copy_text(chat_status, sizeof(chat_status),
+                  queued ? "Message queued. It will run after the current turn."
+                         : "Message sent.");
+        redraw();
+    } else {
+        snprintf(chat_status, sizeof(chat_status), "Not sent: %s.", err);
+        redraw();
+    }
+}
+
+static char composer_buf[1100];
+
+static void open_composer_keyboard(void)
+{
+    if (app.status != ST_THREAD || chat_sending || chat_state == 0 || chat_state == 2)
+        return;
+    copy_text(composer_buf, sizeof(composer_buf), "");
+    OpenKeyboard("Write a message", composer_buf, sizeof(composer_buf) - 1, 0,
+                 composer_done);
+}
+
+static ibitmap *load_icon_one(const char *dir, const char *name,
+                              const unsigned char *data, unsigned int len,
+                              const char *suffix)
+{
+    char path[300];
+    snprintf(path, sizeof(path), "%s/%s%s.png", dir, name, suffix);
+    FILE *f = fopen(path, "rb");
+    int need = 1;
+    if (f) {
+        fseek(f, 0, SEEK_END);
+        long size = ftell(f);
+        fclose(f);
+        need = size != (long)len;
+    }
+    if (need) {
+        f = fopen(path, "wb");
+        if (f) {
+            fwrite(data, 1, len, f);
+            fclose(f);
+        }
+    }
+    return LoadPNGStretch(path, 48, 48, 1, 1);
+}
+
 static void load_icons(void)
 {
     char dir[180];
     snprintf(dir, sizeof(dir), "%s/icons", APP_DIR);
     mkdir(dir, 0777);
     for (int i = 0; i < IC_COUNT; i++) {
-        char path[260];
-        snprintf(path, sizeof(path), "%s/%s.png", dir, ICON_TABLE[i].name);
-        FILE *f = fopen(path, "rb");
-        int need = 1;
-        if (f) {
-            fseek(f, 0, SEEK_END);
-            long size = ftell(f);
-            fclose(f);
-            need = size != (long)ICON_TABLE[i].len;
-        }
-        if (need) {
-            f = fopen(path, "wb");
-            if (f) {
-                fwrite(ICON_TABLE[i].data, 1, ICON_TABLE[i].len, f);
-                fclose(f);
-            }
-        }
-        icon_bmps[i] = LoadPNGStretch(path, 48, 48, 1, 1);
+        icon_bmps[i] = load_icon_one(dir, ICON_TABLE[i].name, ICON_TABLE[i].data,
+                                     ICON_TABLE[i].len, "");
+        icon_bmps_w[i] = load_icon_one(dir, ICON_TABLE_W[i].name,
+                                       ICON_TABLE_W[i].data, ICON_TABLE_W[i].len, "_w");
+        icon_bmps_g[i] = load_icon_one(dir, ICON_TABLE_G[i].name,
+                                       ICON_TABLE_G[i].data, ICON_TABLE_G[i].len, "_g");
+        icon_bmps_lg[i] = load_icon_one(dir, ICON_TABLE_LG[i].name,
+                                        ICON_TABLE_LG[i].data, ICON_TABLE_LG[i].len, "_lg");
     }
 }
 
 static void draw_icon(int idx, int x, int y, int size)
 {
-    if (idx >= 0 && idx < IC_COUNT && icon_bmps[idx])
-        StretchBitmap(x, y, size, size, icon_bmps[idx], 0);
+    ibitmap *bmp = NULL;
+    if (idx >= 0 && idx < IC_COUNT)
+        bmp = ui_dark ? icon_bmps_w[idx] : icon_bmps[idx];
+    if (bmp)
+        StretchBitmap(x, y, size, size, bmp, 0);
+}
+
+static void draw_icon_soft(int idx, int x, int y, int size)
+{
+    ibitmap *bmp = NULL;
+    if (idx >= 0 && idx < IC_COUNT)
+        bmp = ui_dark ? icon_bmps_lg[idx] : icon_bmps_g[idx];
+    if (bmp)
+        StretchBitmap(x, y, size, size, bmp, 0);
 }
 
 static void fit_text(const char *src, int max_w, char *out, size_t size)
@@ -1371,11 +2697,11 @@ static int draw_section(const char *title, int count, int y, int open, int icon)
         draw_icon(icon, 24, y + 10, 26);
         tx = 58;
     }
-    SetFont(font_status, DGRAY);
+    SetFont(font_status, COL_2);
     DrawTextRect(tx, y, 400, 46, title, ALIGN_LEFT | VALIGN_MIDDLE);
     char buf[16];
     snprintf(buf, sizeof(buf), "%d", count);
-    SetFont(font_body, DGRAY);
+    SetFont(font_body, COL_2);
     DrawTextRect(620, y + 10, 50, 30, buf, ALIGN_RIGHT | VALIGN_TOP);
     draw_icon(open ? IC_CHEV_D : IC_CHEV_R, 690, y + 8, 28);
     return y + 54;
@@ -1409,14 +2735,14 @@ static void elapsed_text(const char *iso, char *out, size_t size)
 
 static void draw_round_rect(int x, int y, int w, int h, int r)
 {
-    DrawLine(x + r, y, x + w - r, y, BLACK);
-    DrawLine(x + r, y + h, x + w - r, y + h, BLACK);
-    DrawLine(x, y + r, x, y + h - r, BLACK);
-    DrawLine(x + w, y + r, x + w, y + h - r, BLACK);
-    DrawCircleQuarter(x + r, y + r, r, ROUND_TOP_LEFT, 1, BLACK, WHITE);
-    DrawCircleQuarter(x + w - r, y + r, r, ROUND_TOP_RIGHT, 1, BLACK, WHITE);
-    DrawCircleQuarter(x + r, y + h - r, r, ROUND_BOTTOM_LEFT, 1, BLACK, WHITE);
-    DrawCircleQuarter(x + w - r, y + h - r, r, ROUND_BOTTOM_RIGHT, 1, BLACK, WHITE);
+    DrawLine(x + r, y, x + w - r, y, COL_FG);
+    DrawLine(x + r, y + h, x + w - r, y + h, COL_FG);
+    DrawLine(x, y + r, x, y + h - r, COL_FG);
+    DrawLine(x + w, y + r, x + w, y + h - r, COL_FG);
+    DrawCircleQuarter(x + r, y + r, r, ROUND_TOP_LEFT, 1, COL_FG, COL_BG);
+    DrawCircleQuarter(x + w - r, y + r, r, ROUND_TOP_RIGHT, 1, COL_FG, COL_BG);
+    DrawCircleQuarter(x + r, y + h - r, r, ROUND_BOTTOM_LEFT, 1, COL_FG, COL_BG);
+    DrawCircleQuarter(x + w - r, y + h - r, r, ROUND_BOTTOM_RIGHT, 1, COL_FG, COL_BG);
 }
 
 static void draw_centered(int x, int y, int w, int h, const char *text, ifont *font, int color)
@@ -1435,8 +2761,8 @@ static void draw_card(int index, int y)
     draw_round_rect(44, y + 20, 46, 46, 8);
     char ini[8];
     initials(r->project, ini, sizeof(ini));
-    draw_centered(44, y + 20, 46, 46, ini, font_body, BLACK);
-    SetFont(font_small, DGRAY);
+    draw_centered(44, y + 20, 46, 46, ini, font_body, COL_FG);
+    SetFont(font_small, COL_2);
     char pfit[140];
     fit_text(r->project, 420, pfit, sizeof(pfit));
     DrawTextRect(104, y + 22, 430, 26, pfit, ALIGN_LEFT | VALIGN_TOP);
@@ -1444,18 +2770,18 @@ static void draw_card(int index, int y)
     if (r->working) {
         elapsed_text(r->started, rel, sizeof(rel));
         draw_icon(IC_CIRCLE_DASHED, 552, y + 23, 20);
-        SetFont(font_small, DGRAY);
+        SetFont(font_small, COL_2);
         DrawTextRect(578, y + 22, 140, 26, rel, ALIGN_LEFT | VALIGN_TOP);
     } else {
         rel_time(r->updated, rel, sizeof(rel));
         DrawTextRect(540, y + 22, 170, 26, rel, ALIGN_RIGHT | VALIGN_TOP);
     }
-    SetFont(font_body, BLACK);
+    SetFont(font_body, COL_FG);
     char fit[200];
     fit_text(r->title, 650, fit, sizeof(fit));
     DrawTextRect(44, y + 78, 650, 32, fit, ALIGN_LEFT | VALIGN_TOP);
     draw_icon(IC_MONITOR, 44, y + 118, 22);
-    SetFont(font_small, DGRAY);
+    SetFont(font_small, COL_2);
     DrawTextRect(74, y + 118, 220, 22, r->machine, ALIGN_LEFT | VALIGN_MIDDLE);
     draw_icon(IC_ALARM, 470, y + 118, 22);
     DrawTextRect(500, y + 118, 80, 22, "Snooze", ALIGN_LEFT | VALIGN_MIDDLE);
@@ -1470,31 +2796,31 @@ static void draw_compact(int index, int y, int undo)
     draw_round_rect(40, y + 7, 36, 36, 7);
     char ini[8];
     initials(r->project, ini, sizeof(ini));
-    draw_centered(40, y + 7, 36, 36, ini, font_small, BLACK);
-    SetFont(font_body, BLACK);
+    draw_centered(40, y + 7, 36, 36, ini, font_small, COL_FG);
+    SetFont(font_body, COL_FG);
     char fit[80];
     fit_text(r->title, 380, fit, sizeof(fit));
     DrawTextRect(88, y + 11, 390, 30, fit, ALIGN_LEFT | VALIGN_TOP);
     if (undo) {
         draw_icon(IC_UNDO, 492, y + 13, 22);
-        SetFont(font_small, DGRAY);
+        SetFont(font_small, COL_2);
         DrawTextRect(520, y + 11, 100, 28, "Un-Settle", ALIGN_LEFT | VALIGN_TOP);
     }
     char rel[40];
     rel_time(r->updated, rel, sizeof(rel));
-    SetFont(font_small, DGRAY);
+    SetFont(font_small, COL_2);
     DrawTextRect(590, y + 11, 120, 28, rel, ALIGN_RIGHT | VALIGN_TOP);
 }
 
 static void draw_topbar(void)
 {
     int w = ScreenWidth();
-    FillArea(0, 0, w, 96, WHITE);
+    FillArea(0, 0, w, 96, COL_BG);
     if (icon)
         StretchBitmap(24, 18, 56, 56, icon, 0);
     draw_round_rect(100, 26, 350, 50, 10);
     draw_icon(IC_SEARCH, 112, 38, 26);
-    SetFont(font_body, DGRAY);
+    SetFont(font_body, COL_2);
     DrawTextRect(148, 26 + (50 - font_body->height) / 2, 290, font_body->height,
                  search_query[0] ? search_query
                                  : (filter_project[0] ? filter_label : "Search for threads"),
@@ -1503,6 +2829,202 @@ static void draw_topbar(void)
     draw_icon(IC_PEN, 574, 32, 36);
     draw_icon(IC_REFRESH, 636, 32, 36);
     draw_icon(IC_SETTINGS, 698, 32, 36);
+}
+
+static void draw_chat_item(chat_item *item, int y)
+{
+    int w = ScreenWidth();
+    if (item->kind == CK_USER) {
+        int bx = 104, bw = 630;
+        draw_round_rect(bx, y, bw, item->height, 14);
+        SetFont(font_small, COL_2);
+        char label[64];
+        if (item->queued)
+            copy_text(label, sizeof(label), "You  ·  Queued");
+        else if (item->time[0])
+            snprintf(label, sizeof(label), "You  ·  %s", item->time);
+        else
+            copy_text(label, sizeof(label), "You");
+        DrawTextRect(bx + 16, y + 10, bw - 32, 22, label, ALIGN_LEFT | VALIGN_TOP);
+        draw_wrapped(item->text, font_body, COL_FG, bx + 16, y + 36, bw - 32, 30,
+                     y + item->height - 8);
+        return;
+    }
+    if (item->kind == CK_ASSISTANT) {
+        SetFont(font_small, COL_2);
+        char label[64];
+        if (item->time[0])
+            snprintf(label, sizeof(label), "T3  ·  %s", item->time);
+        else
+            copy_text(label, sizeof(label), "T3");
+        DrawTextRect(32, y + 2, w - 64, 22, label, ALIGN_LEFT | VALIGN_TOP);
+        draw_wrapped(item->text, font_body, COL_FG, 32, y + 26, w - 64, 30,
+                     y + item->height);
+        return;
+    }
+    if (item->kind == CK_TOOL) {
+        draw_icon(IC_TERMINAL, 30, y + 6, 22);
+        SetFont(font_small, COL_2);
+        char fit[400];
+        fit_text(item->text, 620, fit, sizeof(fit));
+        DrawTextRect(60, y + 4, 650, 26, fit, ALIGN_LEFT | VALIGN_TOP);
+        if (item->failed && item->detail) {
+            SetFont(font_small, COL_2);
+            fit_text(item->detail, 620, fit, sizeof(fit));
+            DrawTextRect(60, y + 30, 650, 22, fit, ALIGN_LEFT | VALIGN_TOP);
+        }
+        return;
+    }
+    if (item->kind == CK_FILE) {
+        draw_icon(IC_PEN, 30, y + 6, 22);
+        SetFont(font_small, COL_2);
+        char label[220];
+        fit_text(item->text, 500, label, sizeof(label));
+        DrawTextRect(60, y + 4, 520, 26, label, ALIGN_LEFT | VALIGN_TOP);
+        if (item->detail && item->detail[0]) {
+            SetFont(font_small, COL_LINE);
+            DrawTextRect(590, y + 4, 120, 26, item->detail, ALIGN_RIGHT | VALIGN_TOP);
+        }
+        return;
+    }
+    if (item->kind == CK_ERROR) {
+        draw_round_rect(24, y, 710, item->height, 12);
+        draw_icon(IC_ALERT, 40, y + 12, 26);
+        SetFont(font_small, COL_2);
+        DrawTextRect(76, y + 10, 620, 22, "Error", ALIGN_LEFT | VALIGN_TOP);
+        draw_wrapped(item->text, font_body, COL_FG, 76, y + 38, 620, 28,
+                     y + item->height - 8);
+        return;
+    }
+    if (item->kind == CK_REASONING) {
+        draw_icon_soft(IC_BRAIN, 30, y + 6, 22);
+        SetFont(font_small, COL_2);
+        DrawTextRect(60, y + 4, 360, 26, "Thinking", ALIGN_LEFT | VALIGN_TOP);
+        draw_icon_soft(item->expanded ? IC_CHEV_D : IC_CHEV_R, 704, y + 6, 22);
+        if (item->expanded)
+            draw_wrapped(item->text, font_small, COL_2, 60, y + 34, 650, 24,
+                         y + item->height - 6);
+        return;
+    }
+    draw_wrapped(item->text, font_small, COL_2, 32, y + 6, w - 64, 24,
+                 y + item->height);
+}
+
+static void draw_thread_header(void)
+{
+    int w = ScreenWidth();
+    FillArea(0, 0, w, 100, COL_BG);
+    draw_icon(IC_ARROW_LEFT, 24, 22, 40);
+    draw_icon(IC_REFRESH, 696, 28, 30);
+
+    SetFont(font_status, COL_FG);
+    char title[220];
+    fit_text(cur_valid ? cur_thread.title : "Thread", 580, title, sizeof(title));
+    DrawTextRect(82, 6, 590, 42, title, ALIGN_LEFT | VALIGN_TOP);
+
+    SetFont(font_small, COL_2);
+    char meta[260];
+    if (cur_valid && cur_thread.working) {
+        char elapsed[40];
+        elapsed_text(cur_thread.started, elapsed, sizeof(elapsed));
+        snprintf(meta, sizeof(meta), "%s  ·  %s  ·  %s", cur_thread.project,
+                 cur_thread.machine, elapsed);
+    } else if (cur_valid) {
+        snprintf(meta, sizeof(meta), "%s  ·  %s", cur_thread.project,
+                 cur_thread.machine);
+    } else {
+        meta[0] = 0;
+    }
+    char mfit[260];
+    fit_text(meta, 500, mfit, sizeof(mfit));
+    DrawTextRect(84, 50, 510, 22, mfit, ALIGN_LEFT | VALIGN_TOP);
+
+    if (cur_valid) {
+        char rel[40];
+        rel_time(cur_thread.updated, rel, sizeof(rel));
+        if (rel[0])
+            DrawTextRect(530, 50, 140, 22, rel, ALIGN_RIGHT | VALIGN_TOP);
+    }
+    DrawLine(24, 94, 734, 94, COL_LINE);
+}
+
+static void draw_thread(void)
+{
+    int w = ScreenWidth();
+    clear_canvas();
+    draw_thread_header();
+
+    if (chat_state == 0) {
+        draw_centered(0, 380, w, 40, "Loading transcript...", font_body, COL_2);
+    } else if (chat_state == 2) {
+        draw_icon(IC_ALERT, (w - 40) / 2, 300, 40);
+        char fit[240];
+        fit_text(chat_error[0] ? chat_error : "Could not load this thread.", 640, fit,
+                 sizeof(fit));
+        draw_centered(0, 354, w, 30, fit, font_body, COL_2);
+        draw_button(250, 430, 258, 60, "Try again");
+    } else if (chat_state == 3) {
+        draw_centered(0, 366, w, 44, "No messages yet.", font_status, COL_FG);
+        draw_centered(0, 424, w, 30, "Tap the reply row below to send the first message.",
+                      font_small, COL_2);
+    } else {
+        int y = CHAT_VIEW_TOP + 10 - chat_scroll;
+        reason_count = 0;
+        SetClip(0, CHAT_VIEW_TOP, w, CHAT_VIEW_H);
+        for (int i = 0; i < chat_count; i++) {
+            int h = chat_items[i].height;
+            if (y + h >= CHAT_VIEW_TOP && y <= CHAT_VIEW_BOTTOM) {
+                draw_chat_item(&chat_items[i], y);
+                if (chat_items[i].kind == CK_REASONING && reason_count < MAX_CHAT_ITEMS) {
+                    reason_y[reason_count] = y;
+                    reason_h[reason_count] = h;
+                    reason_idx[reason_count] = i;
+                    reason_count++;
+                }
+            }
+            y += h + 6;
+        }
+        if (cur_valid && cur_thread.working && y > CHAT_VIEW_TOP && y < CHAT_VIEW_BOTTOM) {
+            char elapsed[40];
+            elapsed_text(cur_thread.started, elapsed, sizeof(elapsed));
+            draw_icon(IC_CIRCLE_DASHED, 32, y + 4, 22);
+            SetFont(font_small, COL_2);
+            DrawTextRect(62, y + 2, 300, 26, elapsed, ALIGN_LEFT | VALIGN_TOP);
+        }
+        SetClip(0, 0, w, ScreenHeight());
+    }
+
+    if (chat_total_h > CHAT_VIEW_H) {
+        int track = 750, top = 110;
+        int thumb = track * CHAT_VIEW_H / chat_total_h;
+        if (thumb < 40)
+            thumb = 40;
+        for (int dot = top; dot < top + track; dot += 10)
+            FillArea(746, dot, 3, 4, COL_LINE);
+        int max = chat_max_scroll();
+        if (max < 1)
+            max = 1;
+        int pos = top + chat_scroll * (track - thumb) / max;
+        FillArea(744, pos, 6, thumb, COL_FG);
+    }
+
+    if (chat_status[0]) {
+        SetFont(font_small, COL_2);
+        char fit[300];
+        fit_text(chat_status, 710, fit, sizeof(fit));
+        DrawTextRect(24, 876, 710, 22, fit, ALIGN_LEFT | VALIGN_TOP);
+    }
+
+    draw_round_rect(24, COMPOSER_Y, 710, COMPOSER_H, 12);
+    draw_icon(IC_PEN, 38, COMPOSER_Y + 14, 28);
+    const char *hint = chat_sending ? "Sending..."
+                        : chat_state == 2 ? "Reply is not available"
+                                          : "Write a reply...";
+    SetFont(font_body, COL_2);
+    DrawTextRect(80, COMPOSER_Y + (COMPOSER_H - font_body->height) / 2, 620,
+                 font_body->height, hint, ALIGN_LEFT | VALIGN_TOP);
+
+    FullUpdate();
 }
 
 static int thread_matches(int i)
@@ -1560,7 +3082,7 @@ static int measure_content(void)
 
 static void draw_threads(void)
 {
-    ClearScreen();
+    clear_canvas();
     int working = 0, done = 0, snoozed = 0, settled = 0;
     for (int i = 0; i < thread_count; i++) {
         if (!thread_matches(i))
@@ -1584,6 +3106,7 @@ static void draw_threads(void)
             if (thread_matches(i) && threads[i].working) {
                 card_y[card_count] = y;
                 card_thread[card_count] = i;
+                card_h[card_count] = 150;
                 card_count++;
                 draw_card(i, y);
                 y += 164;
@@ -1598,6 +3121,7 @@ static void draw_threads(void)
                 !threads[i].snoozed) {
                 card_y[card_count] = y;
                 card_thread[card_count] = i;
+                card_h[card_count] = 150;
                 card_count++;
                 draw_card(i, y);
                 y += 164;
@@ -1610,6 +3134,12 @@ static void draw_threads(void)
         for (int i = 0; i < thread_count; i++) {
             if (thread_matches(i) && !threads[i].working && !threads[i].settled &&
                 threads[i].snoozed) {
+                if (card_count < MAX_THREADS) {
+                    card_y[card_count] = y;
+                    card_thread[card_count] = i;
+                    card_h[card_count] = 50;
+                    card_count++;
+                }
                 draw_compact(i, y, 0);
                 y += 60;
             }
@@ -1620,6 +3150,12 @@ static void draw_threads(void)
     if (sec_open[3]) {
         for (int i = 0; i < thread_count; i++) {
             if (thread_matches(i) && threads[i].settled) {
+                if (card_count < MAX_THREADS) {
+                    card_y[card_count] = y;
+                    card_thread[card_count] = i;
+                    card_h[card_count] = 50;
+                    card_count++;
+                }
                 draw_compact(i, y, 1);
                 y += 60;
             }
@@ -1638,7 +3174,7 @@ static void draw_threads(void)
 
     /* Dotted scrollbar track, with a solid thumb when the list scrolls. */
     for (int dot = 110; dot < 960; dot += 10)
-        FillArea(746, dot, 3, 4, BLACK);
+        FillArea(746, dot, 3, 4, COL_FG);
     if (content_height > 900) {
         int track = 860, top = 110;
         int thumb = track * 900 / content_height;
@@ -1648,7 +3184,7 @@ static void draw_threads(void)
         if (max_scroll < 1)
             max_scroll = 1;
         int pos = top + scroll_y * (track - thumb) / max_scroll;
-        FillArea(744, pos, 6, thumb, BLACK);
+        FillArea(744, pos, 6, thumb, COL_FG);
     }
     FullUpdate();
 }
@@ -1656,7 +3192,7 @@ static void draw_threads(void)
 static void draw_project_row(int y, const char *label, const char *id, int selected)
 {
     draw_round_rect(24, y, 710, 56, 10);
-    SetFont(font_body, BLACK);
+    SetFont(font_body, COL_FG);
     char fit[140];
     fit_text(label, 580, fit, sizeof(fit));
     DrawTextRect(44, y + 12, 580, 32, fit, ALIGN_LEFT | VALIGN_TOP);
@@ -1672,9 +3208,9 @@ static void draw_project_row(int y, const char *label, const char *id, int selec
 
 static void draw_projects(void)
 {
-    ClearScreen();
+    clear_canvas();
     draw_icon(IC_ARROW_LEFT, 24, 24, 40);
-    SetFont(font_title, BLACK);
+    SetFont(font_title, COL_FG);
     DrawTextRect(84, 20, 400, 56, "Projects", ALIGN_LEFT | VALIGN_TOP);
     proj_row_count = 0;
     int y = 104;
@@ -1706,8 +3242,8 @@ static void draw_projects(void)
 
 static void refresh_threads(void)
 {
-    FillArea(0, 96, ScreenWidth(), 44, WHITE);
-    SetFont(font_body, DGRAY);
+    FillArea(0, 96, ScreenWidth(), 44, COL_BG);
+    SetFont(font_body, COL_2);
     DrawTextRect(30, 102, ScreenWidth() - 60, 30, "Refreshing threads...",
                  ALIGN_LEFT | VALIGN_TOP);
     FullUpdate();
@@ -1719,6 +3255,11 @@ static void refresh_threads(void)
 static void refresh_tick(void)
 {
     SetWeakTimer("refreshtick", refresh_tick, 60000);
+    if (app.status == ST_THREAD) {
+        if (cur_valid && cur_thread.working)
+            redraw();
+        return;
+    }
     if (app.status != ST_CONNECTED || !app.threads_loaded)
         return;
     int working = 0;
@@ -1805,6 +3346,8 @@ static const char *status_text(void)
         return "Settings";
     case ST_PROJECTS:
         return "Projects";
+    case ST_THREAD:
+        return "Thread";
     case ST_ERROR:
         return "Problem";
     }
@@ -1814,14 +3357,14 @@ static const char *status_text(void)
 static void draw_button(int x, int y, int w, int h, const char *label)
 {
     draw_round_rect(x, y, w, h, 10);
-    draw_centered(x, y, w, h, label, font_body, BLACK);
+    draw_centered(x, y, w, h, label, font_body, COL_FG);
 }
 
 static void settings_row(int y, const char *label, const char *value)
 {
-    SetFont(font_small, DGRAY);
+    SetFont(font_small, COL_2);
     DrawTextRect(44, y, 140, 30, label, ALIGN_LEFT | VALIGN_TOP);
-    SetFont(font_body, BLACK);
+    SetFont(font_body, COL_FG);
     char fit[300];
     fit_text(value, 500, fit, sizeof(fit));
     DrawTextRect(190, y, 520, 30, fit, ALIGN_LEFT | VALIGN_TOP);
@@ -1830,12 +3373,12 @@ static void settings_row(int y, const char *label, const char *value)
 static void draw_settings(void)
 {
     int w = ScreenWidth();
-    ClearScreen();
+    clear_canvas();
     draw_icon(IC_ARROW_LEFT, 24, 24, 40);
-    SetFont(font_title, BLACK);
+    SetFont(font_title, COL_FG);
     DrawTextRect(84, 20, 400, 56, "Settings", ALIGN_LEFT | VALIGN_TOP);
 
-    SetFont(font_status, DGRAY);
+    SetFont(font_status, COL_2);
     DrawTextRect(30, 104, 400, 46, "Connection", ALIGN_LEFT | VALIGN_TOP);
     draw_round_rect(24, 154, 710, 190, 12);
     settings_row(174, "Server", app.base[0] ? app.base : "not set");
@@ -1850,7 +3393,7 @@ static void draw_settings(void)
     draw_button(24, 532, 710, 64,
                 app.clerk_token[0] ? "T3 Connect machines" : "T3 Connect sign-in");
 
-    SetFont(font_status, DGRAY);
+    SetFont(font_status, COL_2);
     DrawTextRect(30, 630, 400, 46, "Machine", ALIGN_LEFT | VALIGN_TOP);
     draw_round_rect(24, 680, 710, 150, 12);
     settings_row(700, "Machine", app.label[0] ? app.label : "unknown");
@@ -1859,7 +3402,7 @@ static void draw_settings(void)
     settings_row(788, "Version", app.version[0] ? app.version : "unknown");
 
     draw_button(24, 870, 710, 64, "Refresh threads");
-    SetFont(font_small, DGRAY);
+    SetFont(font_small, COL_2);
     DrawTextRect(30, 960, w - 60, 26, "Home = exit", ALIGN_LEFT | VALIGN_TOP);
     FullUpdate();
 }
@@ -1889,6 +3432,10 @@ static void load_icon(void)
 
 static void draw_all(void)
 {
+    if (app.status == ST_THREAD) {
+        draw_thread();
+        return;
+    }
     if (app.status == ST_PROJECTS) {
         draw_projects();
         return;
@@ -1902,16 +3449,16 @@ static void draw_all(void)
         return;
     }
     int w = ScreenWidth();
-    ClearScreen();
+    clear_canvas();
 
     /* Header: the icon alone. */
     if (icon)
         DrawBitmap(30, 14, icon);
 
     /* Big status */
-    SetFont(font_status, BLACK);
+    SetFont(font_status, COL_FG);
     DrawTextRect(30, 132, w - 60, 64, status_text(), ALIGN_LEFT | VALIGN_TOP);
-    SetFont(font_small, DGRAY);
+    SetFont(font_small, COL_2);
     char status[320];
     snprintf(status, sizeof(status), "%s", app.message);
     DrawTextRect(30, 204, w - 60, 92, status, ALIGN_LEFT | VALIGN_TOP);
@@ -1919,11 +3466,11 @@ static void draw_all(void)
     if (app.status == ST_RELAY) {
         int ry = 300;
         for (int i = 0; i < relay_count && ry < 700; i++) {
-            SetFont(font_body, BLACK);
+            SetFont(font_body, COL_FG);
             DrawTextRect(30, ry, w - 60, 30,
                          relay_envs[i].label[0] ? relay_envs[i].label : "(no name)",
                          ALIGN_LEFT | VALIGN_TOP);
-            SetFont(font_small, DGRAY);
+            SetFont(font_small, COL_2);
             DrawTextRect(30, ry + 30, w - 60, 24,
                          relay_envs[i].base[0] ? relay_envs[i].base : "(no address)",
                          ALIGN_LEFT | VALIGN_TOP);
@@ -1931,19 +3478,19 @@ static void draw_all(void)
         }
     } else if (app.status == ST_DEVICE) {
         /* Device-code sign-in screen. */
-        SetFont(font_small, DGRAY);
+        SetFont(font_small, COL_2);
         DrawTextRect(30, 300, w - 60, 24, "Open this address on your phone:",
                      ALIGN_LEFT | VALIGN_TOP);
-        SetFont(font_body, BLACK);
+        SetFont(font_body, COL_FG);
         DrawTextRect(30, 330, w - 60, 30,
                      app.verify_uri[0] ? app.verify_uri : "https://accounts.t3.codes/device",
                      ALIGN_LEFT | VALIGN_TOP);
-        SetFont(font_small, DGRAY);
+        SetFont(font_small, COL_2);
         DrawTextRect(30, 380, w - 60, 24, "Then enter this code:", ALIGN_LEFT | VALIGN_TOP);
-        SetFont(font_status, BLACK);
+        SetFont(font_status, COL_FG);
         DrawTextRect(30, 410, w - 60, 70, app.user_code[0] ? app.user_code : "----",
                      ALIGN_LEFT | VALIGN_TOP);
-        SetFont(font_small, DGRAY);
+        SetFont(font_small, COL_2);
         DrawTextRect(30, 492, w - 60, 24, "Waiting for your approval...",
                      ALIGN_LEFT | VALIGN_TOP);
     } else {
@@ -1956,9 +3503,9 @@ static void draw_all(void)
                 snprintf(setup, sizeof(setup), "Open on your phone: http://%s:%d", ip, SETUP_PORT);
             else
                 snprintf(setup, sizeof(setup), "Connect Wi-Fi to see the setup address.");
-            SetFont(font_body, BLACK);
+            SetFont(font_body, COL_FG);
             DrawTextRect(30, 300, w - 60, 30, setup, ALIGN_LEFT | VALIGN_TOP);
-            SetFont(font_small, DGRAY);
+            SetFont(font_small, COL_2);
             DrawTextRect(30, 334, w - 60, 24,
                          "Then paste the pairing link there. No typing on this screen.",
                          ALIGN_LEFT | VALIGN_TOP);
@@ -1966,13 +3513,13 @@ static void draw_all(void)
 
         /* Details */
         int y = 380;
-        SetFont(font_small, DGRAY);
+        SetFont(font_small, COL_2);
         DrawTextRect(30, y, 150, 26, "Server", ALIGN_LEFT | VALIGN_TOP);
         DrawTextRect(30, y + 28, 150, 26, "Device", ALIGN_LEFT | VALIGN_TOP);
         DrawTextRect(30, y + 56, 150, 26, "Version", ALIGN_LEFT | VALIGN_TOP);
         DrawTextRect(30, y + 84, 150, 26, "T3 Connect", ALIGN_LEFT | VALIGN_TOP);
 
-        SetFont(font_body, BLACK);
+        SetFont(font_body, COL_FG);
         DrawTextRect(190, y, w - 220, 26, app.base[0] ? app.base : "not set",
                      ALIGN_LEFT | VALIGN_TOP);
         DrawTextRect(190, y + 28, w - 220, 26, app.label[0] ? app.label : "unknown",
@@ -1989,7 +3536,7 @@ static void draw_all(void)
         }
         DrawTextRect(190, y + 84, w - 220, 26, tok, ALIGN_LEFT | VALIGN_TOP);
 
-        DrawLine(30, 500, w - 30, 500, BLACK);
+        DrawLine(30, 500, w - 30, 500, COL_FG);
     }
 
     /* Buttons */
@@ -2007,7 +3554,7 @@ static void draw_all(void)
     }
 
     /* Footer */
-    SetFont(font_small, DGRAY);
+    SetFont(font_small, COL_2);
     DrawTextRect(30, 936, w - 60, 26,
                  "Pair: run `t3 pair`, then paste the link into the phone page above.",
                  ALIGN_LEFT | VALIGN_TOP);
@@ -2104,6 +3651,50 @@ static void handle_touch(int x, int y)
         }
         return;
     }
+    if (app.status == ST_THREAD) {
+        if (inside(x, y, 16, 16, 70, 64)) {
+            close_thread();
+            return;
+        }
+        if (inside(x, y, 680, 20, 60, 60)) {
+            fetch_transcript(cur_thread.id);
+            return;
+        }
+        if (chat_state == 2 && inside(x, y, 250, 430, 258, 60)) {
+            fetch_transcript(cur_thread.id);
+            return;
+        }
+        if (x >= 738 && chat_total_h > CHAT_VIEW_H) {
+            int track = 750, top = 110;
+            int thumb = track * CHAT_VIEW_H / chat_total_h;
+            if (thumb < 40)
+                thumb = 40;
+            int span = track - thumb;
+            if (span < 1)
+                span = 1;
+            int rel = y - top;
+            if (rel < 0)
+                rel = 0;
+            if (rel > span)
+                rel = span;
+            chat_scroll = rel * chat_max_scroll() / span;
+            redraw();
+            return;
+        }
+        for (int i = 0; i < reason_count; i++) {
+            if (inside(x, y, 24, reason_y[i], 710, reason_h[i])) {
+                chat_items[reason_idx[i]].expanded = !chat_items[reason_idx[i]].expanded;
+                chat_recalc();
+                redraw();
+                return;
+            }
+        }
+        if (inside(x, y, 24, COMPOSER_Y, 710, COMPOSER_H)) {
+            open_composer_keyboard();
+            return;
+        }
+        return;
+    }
     if (app.status == ST_SETTINGS) {
         if (inside(x, y, 24, 16, 70, 64)) {
             app.status = app.threads_loaded ? ST_CONNECTED
@@ -2191,7 +3782,12 @@ static void handle_touch(int x, int y)
             }
         }
         for (int k = 0; k < card_count; k++) {
-            if (inside(x, y, 44, card_y[k] + 18, 470, 52)) {
+            int cy = card_y[k];
+            int ch = card_h[k];
+            if (!inside(x, y, 24, cy, 710, ch))
+                continue;
+            /* The project badge still filters. The rest of the card opens it. */
+            if (ch == 150 && inside(x, y, 44, cy + 20, 46, 46)) {
                 thread_row *r = &threads[card_thread[k]];
                 if (strcmp(r->project, "No project") == 0) {
                     copy_text(filter_project, sizeof(filter_project), "__none__");
@@ -2204,6 +3800,8 @@ static void handle_touch(int x, int y)
                 redraw();
                 return;
             }
+            open_thread(card_thread[k]);
+            return;
         }
         return;
     }
@@ -2255,6 +3853,7 @@ static int main_handler(int type, int par1, int par2)
     case EVT_INIT:
         /* Use the full 758x1024 panel, or later full updates shift by 70px. */
         SetPanelType(PANEL_DISABLED);
+        palette_update();
         font_title = OpenFont(DEFAULTFONTB, 40, 1);
         font_status = OpenFont(DEFAULTFONTB, 32, 1);
         font_body = OpenFont(DEFAULTFONT, 22, 1);
@@ -2285,11 +3884,21 @@ static int main_handler(int type, int par1, int par2)
         return 1;
 
     case EVT_POINTERDOWN:
-        if (app.status == ST_CONNECTED && app.threads_loaded)
+        if ((app.status == ST_CONNECTED && app.threads_loaded) ||
+            app.status == ST_THREAD)
             drag_y = par2;
         return 1;
 
     case EVT_POINTERUP:
+        if (app.status == ST_THREAD && drag_y >= 0) {
+            int dy = drag_y - par2;
+            drag_y = -1;
+            if (dy > 24 || dy < -24) {
+                chat_scroll_by(dy);
+                redraw();
+                return 1;
+            }
+        }
         if (app.status == ST_CONNECTED && app.threads_loaded && drag_y >= 0) {
             int dy = drag_y - par2;
             drag_y = -1;
@@ -2314,7 +3923,11 @@ static int main_handler(int type, int par1, int par2)
             CloseApp();
         else if (par1 == IV_KEY_MENU)
             open_pair_keyboard();
-        else if (app.status == ST_CONNECTED && app.threads_loaded &&
+        else if (app.status == ST_THREAD &&
+                 (par1 == IV_KEY_NEXT || par1 == IV_KEY_PREV)) {
+            chat_scroll_by(par1 == IV_KEY_NEXT ? 320 : -320);
+            redraw();
+        } else if (app.status == ST_CONNECTED && app.threads_loaded &&
                  (par1 == IV_KEY_NEXT || par1 == IV_KEY_PREV)) {
             int max_scroll = content_height - 900;
             if (max_scroll < 0)
@@ -2326,6 +3939,11 @@ static int main_handler(int type, int par1, int par2)
                 scroll_y = 0;
             redraw();
         }
+        return 1;
+
+    case EVT_CONFIGCHANGED:
+        palette_update();
+        redraw();
         return 1;
 
     case EVT_EXIT:

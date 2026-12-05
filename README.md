@@ -17,6 +17,14 @@ change recipes, invariants and the validation loop. The documentation index is
 
 ![Thread list](docs/screenshots/home.png)
 
+![Thread chat](docs/screenshots/chat.png)
+
+| Dark home | Dark chat with a queued reply |
+|---|---|
+| ![Dark home](docs/screenshots/home-dark.png) | ![Dark chat](docs/screenshots/chat-dark.png) |
+| **Expanded reasoning** | **Empty thread** |
+| ![Reasoning](docs/screenshots/chat-reasoning.png) | ![Empty](docs/screenshots/chat-empty.png) |
+
 | Working section | Project picker |
 |---|---|
 | ![Working](docs/screenshots/working.png) | ![Projects](docs/screenshots/projects.png) |
@@ -39,8 +47,18 @@ The app also has its own icon in the reader's app library:
   updates every minute.
 - Collapse and expand each section. The scroll position stays.
 - Scroll with the page buttons, a swipe, or a click on the scrollbar.
-- Filter by project from the folder icon or by tapping a project on a card.
+- Filter by project from the folder icon or from the project badge on a card.
 - Search threads by title, project or machine name.
+- Open a thread from a card or a settled row. The list scroll position is kept.
+- Show the real transcript: user messages, assistant messages, tool calls,
+  file edits, errors and notices. Long text wraps.
+- Show reasoning as a compact **Thinking** row. Tap it to expand or collapse.
+- Show the thread title, project, machine, status and relative time.
+- Send a follow-up from the composer. The app gets a WebSocket ticket, opens
+  the socket, and sends `message.dispatch`.
+- Show a reply that the server queues behind the current run as **Queued**.
+  When the transcript catches up, the real message replaces it.
+- Follow the reader's dark mode. One palette covers the whole app.
 - Show connection and machine details in Settings.
 - Refresh the thread list.
 - Appear as **T3 Code** with the T3 icon in the app library.
@@ -48,13 +66,13 @@ The app also has its own icon in the reader's app library:
 ## What does not work yet
 
 - Snooze, Settle and Un-Settle are drawn but not sent to the server. The
-  commands need a WebSocket RPC call (`orchestration.dispatchCommand`). This is
-  the next task.
-- There is no thread detail screen and no chat input yet. This is planned as a
-  separate piece.
+  commands also need the WebSocket RPC.
+- The composer sends text only. It does not send files or pictures.
+- Attachments, plans, approvals and questions from the agent are not shown.
 - The T3 Connect relay can list machines but cannot open them. See
   [T3 Connect](#t3-connect).
-- Touch swipe scrolling is implemented but not yet checked on the emulator.
+- Touch swipe scrolling is implemented but not yet checked on a physical
+  device.
 
 ## How it connects
 
@@ -105,6 +123,36 @@ GET /api/orchestration/shell?omitIdleSubagents=1&omitOlderSettled=1
 
 The app reads `threads` and `projects` from the JSON. It draws the real data.
 If the server is off or the request fails, the list does not appear.
+
+### Thread transcript
+
+```text
+GET /api/orchestration/threads/<threadId>/transcript
+    Authorization: Bearer <access token>
+    X-T3-Gate: <secret>
+    x-t3-orchestration-protocol: 2
+```
+
+The app reads `items` and draws the real message types. It does not make up
+messages. If the server accepts a reply but the transcript has not caught up
+yet, the app marks that reply as **Queued**.
+
+### Send a reply
+
+The device build of libcurl has no `ws` or `wss` protocol. The app gets a
+short-lived ticket, opens a TLS connection, performs the WebSocket upgrade
+itself, and writes masked frames.
+
+```text
+POST /api/auth/websocket-ticket/rpc
+    Authorization: Bearer <access token>
+    X-T3-Gate: <secret>
+
+GET /ws?orchestrationProtocol=2&wsTicket=<ticket>
+```
+
+The command is `orchestration.dispatchCommand` with a `message.dispatch`
+payload. The server answers `Success` with a sequence number.
 
 ## Build
 
@@ -195,14 +243,26 @@ palette works. A 4-bit image and a 128-pixel width did not work.
 The reader screen is 758 x 1024 pixels, black and white. The app uses:
 
 - The T3 icon and a search field in the top bar.
-- Lucide icons, rasterised to black PNGs and embedded in the binary.
+- Lucide icons, embedded in the binary in four colour sets.
 - Rounded cards, badges and fields.
 - A dotted scrollbar with a solid thumb.
 - Page buttons, swipe and scrollbar click to move.
 
+### Palette and dark mode
+
+The app has no theme switch. It reads the reader's own setting with the
+InkView global config: `screen_mode_inverted` and `night_mode`. When the reader
+is inverted, the app draws white text on black and swaps its two grays.
+
+One palette covers the whole app: top bar, search field, cards, badges,
+section titles, counts, icons, scrollbar, settings and chat. Body text uses the
+full foreground colour. Labels, timestamps, underlines, separators and tool
+calls use the lighter gray of the active mode. The app reloads the palette on
+`EVT_CONFIGCHANGED`.
+
 Icons: search, folder, folder-open, square-pen, funnel (unused), settings,
 monitor, alarm-clock, check, chevron-down, chevron-right, undo-2, arrow-left,
-refresh-cw and circle-dashed.
+refresh-cw, circle-dashed, square-terminal, circle-alert, send and brain.
 
 ## T3 Connect
 
@@ -227,7 +287,7 @@ Makefile          ARM build
 jsmn.h            JSON parser
 icon.png          header icon
 icon_png.h        header icon bytes
-icons/            Lucide SVG and PNG sources
+icons/            Lucide SVG and four PNG colour sets
 icons_png.h       embedded icon bytes
 t3reader.bmp      app library icon
 t3reader_f.bmp    app library focused icon

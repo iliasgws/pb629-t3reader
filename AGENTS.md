@@ -72,25 +72,24 @@ There is no unit-test suite. Validate with the loop below.
 The screen is 758 x 1024. Always check the top bar, the cards, the bottom of
 the list and the scrollbar.
 
-## Source map (main.c, about 2350 lines)
+## Source map (main.c, about 3930 lines)
 
 | Lines | Content |
 |---|---|
-| 1-170 | Includes, constants, structs, globals |
-| 174-312 | String helpers, JSON helpers (`jsmn` with parent links) |
-| 315-390 | HTTP helpers and the gate header |
-| 393-710 | Phone setup page and T3 Connect device login |
-| 720-830 | Config load and save |
-| 830-910 | Pairing link parser, including `&gate=` |
-| 915-1090 | Token exchange, session check, network, relay list |
-| 1096-1300 | Shell fetch and thread/project parsing |
-| 1303-1505 | Icon cache, text fit, sections, cards, bars |
-| 1508-1560 | Search and project matching, content height |
-| 1561-1734 | Thread screen, project picker, refresh |
-| 1735-1867 | Connect flow, buttons, settings screen |
-| 1868-2017 | Dispatch, status screen, thread list entry |
-| 2019-2249 | Keyboard, pairing/search callbacks, touch handling |
-| 2252-2351 | InkView event handler and `main` |
+| 1-240 | Includes, constants, structs, palette macros, globals |
+| 240-390 | String, JSON and HTTP helpers with the gate header |
+| 393-782 | Phone setup page and T3 Connect device login |
+| 783-903 | Palette detection, config load and save |
+| 904-995 | Pairing link parser, including `&gate=` |
+| 996-1170 | Token exchange, session check, network, relay list |
+| 1171-1387 | Shell fetch and thread/project parsing |
+| 1388-2050 | Transcript fetch, parse, text wrap, queued row |
+| 2051-2480 | WebSocket ticket, manual TLS upgrade, send |
+| 2481-2560 | Open and close a thread, composer |
+| 2561-3280 | Icon sets, cards, chat drawing, list drawing |
+| 3281-3530 | Settings, status screen, dispatch |
+| 3531-3805 | Keyboard, pairing/search callbacks, touch handling |
+| 3806-3928 | InkView event handler and `main` |
 
 Read only the range you need. Do not open the whole file for a small change.
 
@@ -115,6 +114,10 @@ Sections are Working, Done, Snoozed and Settled:
 `thread_matches(i)` applies the search text and the project filter. Every
 section count, every loop and `measure_content()` must use it.
 
+A chat row keeps its kind, text, secondary detail, time, message id, expanded
+state and measured height. Kinds are user, assistant, tool, file, error, notice
+and reasoning.
+
 ## Server calls
 
 All calls go to `<base>` and carry the gate header when a secret is saved.
@@ -123,11 +126,19 @@ All calls go to `<base>` and carry the gate header when a secret is saved.
 POST /oauth/token
 GET  /api/auth/session
 GET  /api/orchestration/shell?omitIdleSubagents=1&omitOlderSettled=1
+GET  /api/orchestration/threads/<id>/transcript
+POST /api/auth/websocket-ticket/rpc
+GET  <base>/ws?orchestrationProtocol=2&wsTicket=<ticket>   (upgrade)
 ```
 
-The shell call also needs `x-t3-orchestration-protocol: 2`. Without it the
-server answers 400. The gate needs `X-T3-Gate: <secret>`. Without it the public
-route answers 403.
+The shell and transcript calls need `x-t3-orchestration-protocol: 2`. Without
+it the server answers 400. The gate needs `X-T3-Gate: <secret>`. Without it the
+public route answers 403.
+
+The platform libcurl has no `ws` or `wss` protocol. `ws_open()` performs the
+HTTP upgrade and `ws_send_frame()` writes masked frames over a TLS connection
+opened with `CURLOPT_CONNECT_ONLY=1`. Do not replace this with `curl_ws_send`:
+the device build answers `CURLE_UNSUPPORTED_PROTOCOL`.
 
 ## Change recipes
 
@@ -151,16 +162,47 @@ screen positions.
 5. The touch handler already loops over four sections. Extend it if you add
    more.
 
+### Open a thread
+
+A tap on a thread card or a compact settled row calls `open_thread(i)`. It
+saves `scroll_y` in `list_scroll_saved`, sets `ST_THREAD`, and loads the
+transcript. The small project badge on a full card still sets the project
+filter. Keep both actions.
+
+`close_thread()` frees the transcript, restores the saved list scroll and
+returns to `ST_CONNECTED`.
+
+### Add a chat item type
+
+1. Add a kind to `chat_kind` if needed.
+2. Read it in `parse_chat_item()`.
+3. Measure it in `chat_measure_item()`.
+4. Draw it in `draw_chat_item()`.
+5. Use `COL_FG` for body text and `COL_2` for labels and tool calls.
+
+Never invent a message. If the server accepted a message but the transcript
+does not show it yet, show the acknowledged text with the "Queued" label.
+
 ### Add a Lucide icon
 
 1. Download the SVG from `https://lucide.dev/icons/<name>` into `icons/`.
-2. Rasterise it to a black 48 x 48 grayscale PNG.
-3. Regenerate `icons_png.h`. The table order is the enum order.
-4. Add the enum value at the end, before `IC_COUNT`.
-5. Draw with `draw_icon(idx, x, y, size)`.
-6. `load_icons()` writes the PNGs beside the config on first run.
+2. Rasterise it to a 48 x 48 grayscale PNG with alpha.
+3. Make three more copies: white on black, dark gray on white, light gray on
+   black, in `icons/w/`, `icons/g/` and `icons/lg/`.
+4. Regenerate `icons_png.h`. It holds four tables in enum order.
+5. Add the enum value at the end, before `IC_COUNT`.
+6. Draw with `draw_icon()` for primary icons or `draw_icon_soft()` for
+   secondary ones.
+7. `load_icons()` writes every colour set beside the config on first run.
 
-Do not reorder the table. Existing enum values would point at the wrong icon.
+Do not reorder the tables. Existing enum values would point at the wrong icon.
+
+### Change the palette
+
+`palette_update()` reads `screen_mode_inverted` and `night_mode` from the
+InkView global config. `COL_BG`, `COL_FG`, `COL_2` and `COL_LINE` are the only
+drawing colours. A background fill must use `clear_canvas()`, not
+`ClearScreen()`. Do not hard-code black, white or a gray in a draw call.
 
 ### Change the app library icon
 
@@ -204,7 +246,10 @@ circle, and cancel when the finger moves. Read
 - Keep the app one binary. Embed assets as C arrays.
 - Keep `JSMN_PARENT_LINKS` defined before `jsmn.h`.
 - Send the gate header on every request when a secret is saved.
-- Show real server data. Do not add sample or fake threads.
+- Show real server data. Do not add sample or fake threads or messages.
+- Keep the whole screen on one palette. Icons must come from the matching
+  colour set.
+- Keep the manual WebSocket upgrade. The device libcurl has no `ws`/`wss`.
 - Do not commit `build/` or `apps/`.
 - Do not print secrets or tokens in logs or docs.
 
@@ -219,12 +264,20 @@ circle, and cancel when the finger moves. Read
   setup page from inside the guest with `curl`.
 - The reader can show a standby image. A cold restart clears it.
 - Full screen updates flash. Keep partial updates for small changes.
+- Dark mode is `screen_mode_inverted=1` in **both** `global.cfg` and
+  `global.cfg.back`, then a reboot. The system inverts its own screens, so the
+  app must invert its palette too.
+- A reboot can show a PIN screen. The emulator stores its PIN settings in
+  `/mnt/secure/pin_config.cfg`. Disable it only for testing.
+- The guest network can turn off after reboot or idle. Turn it on again before
+  a transcript or send test.
 
 ## Known limits
 
-- Settle, Un-Settle and Snooze are not sent to the server yet.
-- There is no thread detail or chat screen. It is planned as separate work.
-- Swipe scrolling is implemented but not checked on the emulator.
+- Settle, Un-Settle and Snooze are still not sent to the server.
+- Swipe scrolling is implemented but not checked on a physical device.
+- A follow-up sent during a run is queued. The app marks it "Queued" and the
+  message joins the transcript after the current turn.
 - T3 Connect can list machines but cannot open them. The relay needs a Clerk
   session token with the `t3-relay` audience. Device OAuth tokens are rejected.
   The public HTTPS route avoids the relay.

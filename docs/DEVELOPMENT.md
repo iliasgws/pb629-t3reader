@@ -21,6 +21,8 @@ does not run an agent.
 8. Styled the list with Lucide icons, rounded cards and a dotted scrollbar.
 9. Added the Working section, project filter, search, settings and refresh.
 10. Split the app into this repository.
+11. Added the thread screen, real transcript, reasoning blocks and composer.
+12. Added the WebSocket send path and app-wide dark mode.
 
 ## Decisions
 
@@ -60,6 +62,49 @@ GET /api/orchestration/shell?omitIdleSubagents=1&omitOlderSettled=1
 
 Without the protocol header the server answers 400. With it, the response has
 `threads` and `projects`. The app reads the fields with jsmn.
+
+### The transcript endpoint
+
+A thread opens from:
+
+```text
+GET /api/orchestration/threads/<threadId>/transcript
+    x-t3-orchestration-protocol: 2
+```
+
+The body has `title`, `updatedAt` and `items`. Each item has an `item` object
+with a `type`. The app reads user and assistant messages, reasoning, command
+execution, dynamic tools, file changes, searches, errors and notices. It skips
+items with no readable text. A long thread can be 3 MB, so the body buffer is
+8 MB and the token array is 400,000 entries.
+
+### Sending a reply
+
+The browser client sends commands over a WebSocket with the Effect RPC JSON
+envelope. The command is:
+
+```text
+orchestration.dispatchCommand
+    type: message.dispatch
+    threadId, messageId, commandId
+    text, attachments: []
+    createdBy: user, creationSource: mobile
+    dispatchMode: start_immediately
+```
+
+The reply is one JSON frame:
+
+```json
+{"_tag":"Exit","requestId":"1","exit":{"_tag":"Success","value":{"sequence":1}}}
+```
+
+### One palette for dark mode
+
+The reader exposes `screen_mode_inverted` and `night_mode` in the InkView
+global config. The app reads them at startup and on `EVT_CONFIGCHANGED`. It
+does not have its own switch. `COL_BG`, `COL_FG`, `COL_2` and `COL_LINE` hold
+the only drawing colours. The four icon PNG sets match the four colours, so a
+white icon is never drawn on a white background.
 
 ### Lucide icons
 
@@ -110,6 +155,37 @@ The launcher ignores `icon.png` inside the app folder. It reads a BMP pair from
 - The tested maximum width is 106 pixels. A 128-pixel square did not load.
 - The BMP row stride is `((width * bits + 31) / 32) * 4`. A wrong stride gives
   diagonal stripes.
+
+### The device libcurl has no WebSocket protocol
+
+The SDK header is 8.12 and has `curl_ws_send()`, but the device library is
+built without `ws` and `wss`. `curl_easy_perform()` on a `wss://` URL returns
+`CURLE_UNSUPPORTED_PROTOCOL`. The app therefore uses `CURLOPT_CONNECT_ONLY=1`
+on a normal HTTPS URL and writes the HTTP upgrade and the masked WebSocket
+frames itself. It forces HTTP/1.1 and turns ALPN off, so the TLS connection
+does not negotiate HTTP/2.
+
+### A sent reply can be queued
+
+If the thread is running, the server accepts `message.dispatch` and puts the
+message in the turn queue. The transcript endpoint shows it only after the
+queue promotes it. The app shows the server-acknowledged text as **Queued**,
+then reloads two seconds after the `Success` reply. Do not show a normal sent
+message until the transcript contains its message id.
+
+### Dark mode needs both config files and a reboot
+
+The firmware restores `global.cfg` from `global.cfg.back` at boot. Set
+`screen_mode_inverted=1` in **both** files, then reboot. The system inverts its
+own screens. The app must invert its own palette to match. Without the reboot,
+the InkView in-memory config stays at the old value.
+
+### A reboot can show a PIN lock
+
+The emulator can ask for a four-digit PIN after a reboot. Its state is in
+`/mnt/secure/pin_config.cfg`. For testing, set `pin_enabled=0` and
+`pin_ask_*=0` in both that file and its `.back`, then reboot. Do not put PIN
+data or recovery details in the repository.
 
 ### A full Proxmox disk broke the Proxy Manager
 
@@ -177,12 +253,11 @@ with the project title `No project` is a no-project thread.
 
 ## Next steps
 
-1. Send commands over the WebSocket RPC (`orchestration.dispatchCommand`).
-   Then Settle, Un-Settle and Snooze can work.
-2. Add a thread detail screen and a message composer. This is a separate
-   piece of work.
+1. Use the same WebSocket path for Settle, Un-Settle and Snooze.
+2. Show attachments, plans, approvals and agent questions in the transcript.
 3. Add snooze choices: one hour, tonight, tomorrow, next week.
 4. Check swipe scrolling and the scrollbar click on a physical device.
+5. Check the manual WebSocket upgrade on a LAN address without TLS.
 
 ## Limits of the emulator
 
