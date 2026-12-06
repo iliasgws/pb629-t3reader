@@ -293,6 +293,9 @@ static char parse_start_iso[32];
 static char parse_end_iso[32];
 static volatile int watch_gen;
 static volatile int notify_pending;
+static volatile int stream_gen;
+static volatile int stream_event;
+static long last_stream_fetch;
 static char pending_question_id[80];
 static char pending_request_id[80];
 static int chat_visible_start;
@@ -370,6 +373,9 @@ static void fetch_archived(void);
 static void load_thumbnails(void);
 static void thread_refresh_tick(void);
 static void fetch_threads(void);
+static void fetch_transcript(const char *thread_id);
+static long now_ms(void);
+static int chat_max_scroll(void);
 static int inside(int x, int y, int rx, int ry, int rw, int rh);
 static void toast_tick(void);
 
@@ -1511,6 +1517,20 @@ static void start_watch(void)
 static void notify_poll(void)
 {
     SetWeakTimer("notifypoll", notify_poll, 500);
+    if (stream_event && app.status == ST_THREAD && cur_valid && !chat_sending &&
+        !hold_active && (chat_state == 1 || chat_state == 3)) {
+        long now = now_ms();
+        if (now - last_stream_fetch >= 1500) {
+            stream_event = 0;
+            last_stream_fetch = now;
+            int was_bottom = chat_scroll >= chat_max_scroll() - 8;
+            if (was_bottom && chat_latest_window)
+                chat_reset_view = 1;
+            chat_silent_refresh = 1;
+            fetch_transcript(cur_thread.id);
+            chat_silent_refresh = 0;
+        }
+    }
     if (!notify_pending)
         return;
     notify_pending = 0;
@@ -3701,10 +3721,216 @@ static int ws_dispatch_message(const char *thread_id, const char *text, char *me
     return ok;
 }
 
+typedef struct {
+    int gen;
+    char id[80];
+} stream_job;
+
+static int stream_wait_gen(int gen, int seconds)
+{
+    while (seconds-- > 0) {
+        if (gen != stream_gen)
+            return 0;
+        sleep(1);
+    }
+    return gen == stream_gen;
+}
+
+static int stream_read_exact(CURL *curl, char *buf, size_t need, int gen)
+{
+    size_t used = 0;
+    while (used < need) {
+        if (gen != stream_gen)
+            return 0;
+        size_t got = 0;
+        int r = ws_raw_recv(curl, buf + used, need - used, &got, 1000);
+        if (r < 0)
+            continue;
+        if (r == 0)
+            return 0;
+        used += got;
+    }
+    return 1;
+}
+
+/*
+ * The subscription is a signal, not a data source. The app fetches the
+ * transcript over HTTP when a frame arrives, so frame payloads are discarded.
+ * Large snapshots can be many megabytes and must not fill a fixed buffer.
+ */
+static void *thread_stream_thread(void *arg)
+{
+    stream_job *job = (stream_job *)arg;
+    char *out = (char *)malloc(65536);
+    if (!out) {
+        free(job);
+        return NULL;
+    }
+
+    while (job->gen == stream_gen) {
+        char ticket[1200] = "";
+        char url[520];
+        snprintf(url, sizeof(url), "%s/api/auth/websocket-ticket/rpc", app.base);
+        int code = http_post_api(url, "", out, 65536);
+        if (code == 200) {
+            jsmntok_t tokens[512];
+            int count = json_parse(out, tokens);
+            if (count > 0)
+                json_string(out, tokens, count, "ticket", ticket, sizeof(ticket));
+        }
+        if (!ticket[0] || job->gen != stream_gen) {
+            if (!stream_wait_gen(job->gen, 3))
+                break;
+            continue;
+        }
+
+        char host[520];
+        const char *p = app.base;
+        if (strncmp(p, "https://", 8) == 0)
+            p += 8;
+        else if (strncmp(p, "http://", 7) == 0)
+            p += 7;
+        snprintf(host, sizeof(host), "%s", p);
+        for (char *q = host; *q; q++)
+            if (*q == '/') {
+                *q = 0;
+                break;
+            }
+        char enc_ticket[3600];
+        if (!url_encode(ticket, enc_ticket, sizeof(enc_ticket)))
+            break;
+        char path[4600];
+        snprintf(path, sizeof(path),
+                 "/ws?orchestrationProtocol=2&frameParts=1&wsTicket=%s",
+                 enc_ticket);
+
+        CURL *curl = curl_easy_init();
+        if (!curl)
+            break;
+        char err[180];
+        if (!ws_open(curl, host, path, err, sizeof(err))) {
+            curl_easy_cleanup(curl);
+            if (!stream_wait_gen(job->gen, 3))
+                break;
+            continue;
+        }
+        char esc_id[240];
+        json_escape(job->id, esc_id, sizeof(esc_id));
+        char request[600];
+        snprintf(request, sizeof(request),
+                 "{\"_tag\":\"Request\",\"id\":\"1\","
+                 "\"tag\":\"orchestration.subscribeThread\","
+                 "\"payload\":{\"threadId\":\"%s\","
+                 "\"acceptBoundedSnapshot\":true,"
+                 "\"acceptCompactTurnItems\":true,"
+                 "\"acceptDeferredWork\":true},\"headers\":[]}",
+                 esc_id);
+        if (!ws_send_frame(curl, 1, request, strlen(request))) {
+            curl_easy_cleanup(curl);
+            if (!stream_wait_gen(job->gen, 3))
+                break;
+            continue;
+        }
+
+        int closed = 0;
+        while (job->gen == stream_gen && !closed) {
+            unsigned char hdr[2];
+            if (!stream_read_exact(curl, (char *)hdr, 2, job->gen))
+                break;
+            int op = hdr[0] & 0x0f;
+            size_t len = hdr[1] & 0x7f;
+            if (len == 126) {
+                unsigned char ext[2];
+                if (!stream_read_exact(curl, (char *)ext, 2, job->gen))
+                    break;
+                len = ((size_t)ext[0] << 8) | ext[1];
+            } else if (len == 127) {
+                unsigned char ext[8];
+                if (!stream_read_exact(curl, (char *)ext, 8, job->gen))
+                    break;
+                unsigned long long big = 0;
+                for (int i = 0; i < 8; i++)
+                    big = (big << 8) | ext[i];
+                if (big > 64ull * 1024ull * 1024ull)
+                    break;
+                len = (size_t)big;
+            }
+            unsigned char mask[4] = {0, 0, 0, 0};
+            int masked = hdr[1] & 0x80;
+            if (masked && !stream_read_exact(curl, (char *)mask, 4, job->gen))
+                break;
+
+            if (op == 8) {
+                closed = 1;
+                break;
+            }
+            if (op == 9) {
+                char ping[125];
+                if (len > sizeof(ping) ||
+                    !stream_read_exact(curl, ping, len, job->gen)) {
+                    closed = 1;
+                    break;
+                }
+                if (masked)
+                    for (size_t i = 0; i < len; i++)
+                        ping[i] = (char)(ping[i] ^ mask[i & 3]);
+                ws_send_frame(curl, 10, ping, len);
+                continue;
+            }
+
+            char sink[2048];
+            size_t left = len;
+            int ok = 1;
+            while (left > 0) {
+                size_t part = left < sizeof(sink) ? left : sizeof(sink);
+                if (!stream_read_exact(curl, sink, part, job->gen)) {
+                    ok = 0;
+                    break;
+                }
+                left -= part;
+            }
+            if (!ok)
+                break;
+            if (op == 1 || op == 0 || op == 2)
+                stream_event = 1;
+        }
+        ws_send_frame(curl, 8, "", 0);
+        curl_easy_cleanup(curl);
+        if (job->gen != stream_gen)
+            break;
+        if (!stream_wait_gen(job->gen, 3))
+            break;
+    }
+
+    free(out);
+    free(job);
+    return NULL;
+}
+
+static void start_thread_stream(void)
+{
+    if (!cur_valid || !cur_thread.id[0])
+        return;
+    stream_gen++;
+    stream_event = 0;
+    last_stream_fetch = now_ms();
+    stream_job *job = (stream_job *)calloc(1, sizeof(stream_job));
+    if (!job)
+        return;
+    job->gen = stream_gen;
+    copy_text(job->id, sizeof(job->id), cur_thread.id);
+    pthread_t th;
+    if (pthread_create(&th, NULL, thread_stream_thread, job) == 0)
+        pthread_detach(th);
+    else
+        free(job);
+}
+
 static void close_thread(void)
 {
     thread_depth = 0;
     watch_gen++;
+    stream_gen++;
     chat_clear();
     chat_error[0] = 0;
     chat_status[0] = 0;
@@ -3733,12 +3959,14 @@ static void open_subagent_thread(const char *id, const char *title, int working)
     cur_thread.working = working;
     cur_valid = 1;
     watch_gen++;
+    stream_gen++;
     chat_visible_start = 0;
     chat_reset_view = 1;
     chat_scroll = 0;
     app.status = ST_THREAD;
     fetch_transcript(cur_thread.id);
     start_watch();
+    start_thread_stream();
 }
 
 static void thread_go_back(void)
@@ -3747,6 +3975,7 @@ static void thread_go_back(void)
         int scroll = thread_parent_scroll;
         int start = thread_parent_start;
         watch_gen++;
+        stream_gen++;
         cur_thread = thread_parent;
         thread_depth = 0;
         chat_reset_view = 0;
@@ -3762,6 +3991,7 @@ static void thread_go_back(void)
         if (chat_scroll < 0)
             chat_scroll = 0;
         start_watch();
+        start_thread_stream();
         redraw();
         return;
     }
@@ -3773,6 +4003,7 @@ static void open_thread(int index)
     if (index < 0 || index >= thread_count)
         return;
     watch_gen++;
+    stream_gen++;
     cur_thread = threads[index];
     cur_valid = 1;
     thread_depth = 0;
@@ -3784,6 +4015,7 @@ static void open_thread(int index)
     app.status = ST_THREAD;
     fetch_transcript(cur_thread.id);
     start_watch();
+    start_thread_stream();
 }
 
 static void composer_done(char *text)
@@ -5515,7 +5747,7 @@ static const char *status_text(void)
     case ST_ATTACHMENT:
         return "Attachment";
     case ST_REFRESH:
-        return "Auto refresh";
+        return "Fallback refresh";
     case ST_ERROR:
         return "Problem";
     }
@@ -5559,7 +5791,7 @@ static void open_refresh_keyboard(void)
 {
     snprintf(refresh_buf, sizeof(refresh_buf), "%d",
              app.refresh_ms > 0 ? app.refresh_ms : 5000);
-    OpenKeyboard("Auto refresh (ms)", refresh_buf, sizeof(refresh_buf) - 1, 0,
+    OpenKeyboard("Fallback refresh (ms)", refresh_buf, sizeof(refresh_buf) - 1, 0,
                  refresh_done);
 }
 
@@ -5568,9 +5800,9 @@ static void draw_refresh(void)
     clear_canvas();
     draw_icon(IC_ARROW_LEFT, 24, 24, 40);
     SetFont(font_title, COL_FG);
-    DrawTextRect(84, 20, 500, 56, "Auto refresh", ALIGN_LEFT | VALIGN_TOP);
+    DrawTextRect(84, 20, 500, 56, "Fallback refresh", ALIGN_LEFT | VALIGN_TOP);
     SetFont(font_small, COL_2);
-    DrawTextRect(30, 92, 700, 30, "Thread updates while the agent works.",
+    DrawTextRect(30, 92, 700, 30, "Live updates use WebSocket. This poll is a fallback.",
                  ALIGN_LEFT | VALIGN_TOP);
 
     static const int presets[] = {1000, 2000, 5000, 10000, 30000, 60000};
@@ -5641,11 +5873,11 @@ static void draw_settings(void)
     char rl[80];
     int rms = app.refresh_ms > 0 ? app.refresh_ms : 5000;
     if (rms % 60000 == 0)
-        snprintf(rl, sizeof(rl), "Auto refresh: %d min", rms / 60000);
+        snprintf(rl, sizeof(rl), "Fallback refresh: %d min", rms / 60000);
     else if (rms % 1000 == 0)
-        snprintf(rl, sizeof(rl), "Auto refresh: %d s", rms / 1000);
+        snprintf(rl, sizeof(rl), "Fallback refresh: %d s", rms / 1000);
     else
-        snprintf(rl, sizeof(rl), "Auto refresh: %d ms", rms);
+        snprintf(rl, sizeof(rl), "Fallback refresh: %d ms", rms);
     draw_button(24, 608, 710, 64, rl);
 
     SetFont(font_status, COL_2);
@@ -6364,6 +6596,8 @@ static int main_handler(int type, int par1, int par2)
         return 1;
 
     case EVT_EXIT:
+        stream_gen++;
+        watch_gen++;
         if (font_title)
             CloseFont(font_title);
         if (font_status)

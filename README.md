@@ -36,12 +36,12 @@ change recipes, invariants and the validation loop. The documentation index is
 | ![Work groups](docs/screenshots/work-groups.png) | ![Last five](docs/screenshots/last-five.png) |
 | **Inline image** | **Full image** |
 | ![Inline image](docs/screenshots/inline-image.png) | ![Image viewer](docs/screenshots/image-viewer.png) |
-| **Zoomed image** | **Auto refresh setting** |
-| ![Image zoom](docs/screenshots/image-zoom.png) | ![Refresh setting](docs/screenshots/refresh-setting.png) |
+| **Zoomed image** | **Fallback refresh setting** |
+| ![Image zoom](docs/screenshots/image-zoom.png) | ![Fallback refresh setting](docs/screenshots/refresh-setting.png) |
 | **Subagents** | **Subagent thread** |
 | ![Subagents](docs/screenshots/subagents.png) | ![Subagent thread](docs/screenshots/subagent-thread.png) |
-| **Waiting on a command** | **Custom refresh delay** |
-| ![Waiting](docs/screenshots/shell-waiting.png) | ![Custom refresh](docs/screenshots/refresh-custom.png) |
+| **Waiting on a command** | **Custom fallback delay** |
+| ![Waiting](docs/screenshots/shell-waiting.png) | ![Custom fallback delay](docs/screenshots/refresh-custom.png) |
 
 | Working section | Project picker |
 |---|---|
@@ -75,8 +75,10 @@ The app also has its own icon in the reader's app library:
 - Open on the last five messages. Tap **Load older messages** for more.
 - Show image attachments as low-resolution thumbnails in the message.
   Tap one to open the full image. Double-tap the full image to zoom or fit.
-- Refresh a working thread automatically. The delay is set in Settings, from
-  100 ms to 10 minutes. The default is 5 seconds.
+- Receive thread updates live over a WebSocket subscription while the thread
+  is open.
+- Keep a fallback refresh. The delay is set in Settings → Fallback refresh,
+  from 100 ms to 10 minutes. The default is 5 seconds.
 - Show the thread title, project, machine, status and relative time.
 - Send a follow-up from the composer. The app gets a WebSocket ticket, opens
   the socket, and sends `message.dispatch`.
@@ -101,15 +103,15 @@ The app also has its own icon in the reader's app library:
 - Show the run status and a Stop button near the composer.
 - Follow the reader's dark mode. One palette covers the whole app.
 - Show connection and machine details in Settings.
-- Set the auto-refresh delay in **Settings → Auto refresh**.
+- Set the fallback refresh delay in **Settings → Fallback refresh**.
 - Refresh the thread list.
 - Appear as **T3 Code** with the T3 icon in the app library.
 
 ## What does not work yet
 
 - The composer sends text only. It does not send files or pictures.
-- Auto refresh is a poll, not a live stream. Each tick downloads the full
-  transcript.
+- Each live update downloads the full transcript. The stream signals a change;
+  it does not carry the message data.
 - This account had no pending approval or proposed plan during the test. The
   renderers and commands exist, but they were not exercised with real data.
 - Approve and Deny buttons are built from the server's approval options. No
@@ -121,7 +123,9 @@ The app also has its own icon in the reader's app library:
 - The floating completion notification is best effort. The emulator has no
   multitasking, so it cannot be tested there. The reader may suspend a
   background app.
-- True streaming is not implemented. Auto refresh polls the transcript.
+- The stream and its reconnect after a network drop were tested on the
+  emulator with a 60 second fallback. A server restart during an open thread
+  was not tested.
 - The T3 Connect relay can list machines but cannot open them. See
   [T3 Connect](#t3-connect).
 - Touch swipe scrolling is checked on the emulator, not on a physical device.
@@ -205,6 +209,22 @@ GET /ws?orchestrationProtocol=2&wsTicket=<ticket>
 
 The command is `orchestration.dispatchCommand` with a `message.dispatch`
 payload. The server answers `Success` with a sequence number.
+
+### Live thread updates
+
+While a thread is open, the app keeps the socket open and subscribes:
+
+```text
+orchestration.subscribeThread {"threadId": "<threadId>"}
+```
+
+Each server frame tells the app that the thread changed. The app then fetches
+the transcript over HTTPS. The frame is a signal, not the message data. The
+subscription uses `frameParts=1`, so the server splits a large snapshot into
+parts of 48 KB.
+
+If the socket closes, the app reconnects after 3 seconds. The fallback refresh
+still runs while the agent works.
 
 ### Thread actions
 

@@ -72,19 +72,19 @@ There is no unit-test suite. Validate with the loop below.
 The screen is 758 x 1024. Always check the top bar, the cards, the bottom of
 the list and the scrollbar.
 
-## Source map (main.c, about 6380 lines)
+## Source map (main.c, about 6620 lines)
 
 | Lines | Content |
 |---|---|
-| 1-310 | Includes, structs, palette macros, globals |
-| 311-860 | String, JSON, HTTP helpers and setup page |
-| 861-1312 | Config, pairing, auth, T3 Connect |
-| 1315-1656 | Shell fetch and thread/project parsing |
-| 1659-3840 | Transcript, work groups, attachments, subagents, assets, watch |
-| 3843-5479 | Actions, hold, composer, icons, settings, auto refresh |
-| 5482-5831 | Drawing: work groups, cards, chat items, action sheet, image |
-| 5834-6223 | Keyboard, pairing/search callbacks, touch handling |
-| 6226-6379 | InkView event handler and `main` |
+| 1-315 | Includes, structs, palette macros, globals |
+| 316-940 | String, JSON, HTTP helpers and setup page |
+| 941-1345 | Config, pairing, auth, T3 Connect |
+| 1346-1690 | Shell fetch and thread/project parsing |
+| 1691-3998 | Transcript, work groups, attachments, subagents, assets, watch, live stream |
+| 3999-4640 | Thread opening, actions, hold, composer |
+| 4642-6075 | Drawing: top bar, threads, settings, work groups, chat items, image |
+| 6076-6466 | Keyboard, pairing/search callbacks, touch handling |
+| 6467-6620 | InkView event handler and `main` |
 
 Read only the range you need. Do not open the whole file for a small change.
 
@@ -123,12 +123,14 @@ GET  /api/auth/session
 GET  /api/orchestration/shell?omitIdleSubagents=1&omitOlderSettled=1
 GET  /api/orchestration/threads/<id>/transcript
 POST /api/auth/websocket-ticket/rpc
-GET  <base>/ws?orchestrationProtocol=2&wsTicket=<ticket>   (upgrade)
+GET  <base>/ws?orchestrationProtocol=2&frameParts=1&wsTicket=<ticket>  (upgrade)
+orchestration.subscribeThread                                (over the upgrade)
 ```
 
 The shell and transcript calls need `x-t3-orchestration-protocol: 2`. Without
 it the server answers 400. The gate needs `X-T3-Gate: <secret>`. Without it the
-public route answers 403.
+public route answers 403. The app keeps the upgraded socket open for the
+thread it shows.
 
 The platform libcurl has no `ws` or `wss` protocol. `ws_open()` performs the
 HTTP upgrade and `ws_send_frame()` writes masked frames over a TLS connection
@@ -243,15 +245,28 @@ moves the start back by ten items and recalculates. Keep the window when the
 user is scrolled up, and pin it to the newest five when the user is at the
 bottom.
 
-### Auto refresh
+### Live updates and fallback refresh
 
-`app.refresh_ms` comes from Settings and from `refresh_ms` in `config.json`.
-The default is 5000 ms. The range is 100 to 600000 ms. `thread_refresh_tick()`
-re-arms itself with the current value and fetches the transcript only while
-the thread is working. A silent fetch keeps the old screen until the new one
-is parsed. It pins to the bottom only when the user was already there.
-**Load older messages** clears `chat_latest_window`; auto refresh must not
-reset an older window back to the newest five.
+The open thread keeps a WebSocket subscription to
+`orchestration.subscribeThread`. `start_thread_stream()` gets a one-time
+ticket and opens the manual TLS upgrade. Each server frame sets
+`stream_event`. `notify_poll()` fetches the transcript over HTTP at most once
+every 1500 ms. The frame payload is discarded, so a large snapshot cannot
+overflow a buffer. The request sets `frameParts=1`, so the server splits a
+large frame into parts of 48 KB.
+
+The stream reconnects after 3 seconds when the connection closes. Closing the
+thread or opening another thread increments `stream_gen`; the old worker
+stops.
+
+`app.refresh_ms` is the fallback poll. It comes from Settings and from
+`refresh_ms` in `config.json`. The default is 5000 ms. The range is 100 to
+600000 ms. `thread_refresh_tick()` re-arms itself with the current value and
+fetches the transcript only while the thread is working. A silent fetch keeps
+the old screen until the new one is parsed. It pins to the bottom only when
+the user was already there. **Load older messages** clears
+`chat_latest_window`; the fallback refresh must not reset an older window back
+to the newest five.
 
 ### Inline images and zoom
 
@@ -356,7 +371,9 @@ circle, and cancel when the finger moves. Read
 - Use the last pointer-move position for a swipe. `EVT_POINTERUP` alone can
   report the start position.
 - Keep the 1.5 second hold and its partial update.
-- Keep auto refresh as a poll. Do not describe it as a live stream.
+- Keep the WebSocket subscription as the primary update path.
+- Keep the fallback poll. Do not remove it or describe it as the only update
+  path.
 - Keep the last-five window and the Load older row.
 - Keep subagent cards tied to `childThreadId`. Do not add fake child threads.
 - The notification is best-effort. Do not claim it works when the OS suspends
@@ -389,8 +406,10 @@ circle, and cancel when the finger moves. Read
 - Swipe scrolling is checked on the emulator, not on a physical device.
 - A follow-up sent during a run is queued. The app marks it "Queued" and the
   message joins the transcript after the current turn.
-- Auto refresh downloads the full transcript on each tick. It is not a live
-  stream. A 5 second setting leaves little idle time on a slow network.
+- The live stream still downloads the full transcript for each update. The
+  fallback poll is a second path to the same data.
+- The stream and its reconnect after a network drop were tested on the
+  emulator with a 60 second fallback. A server restart was not tested.
 - The emulator has no multitasking, so `IsTaskActive()` is always 1 and the
   floating notification cannot be tested there. The in-app "Run finished."
   line is the foreground path.

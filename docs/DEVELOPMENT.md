@@ -25,10 +25,11 @@ does not run an agent.
 12. Added the WebSocket send path and app-wide dark mode.
 13. Added the action sheet, press-and-hold, thread commands and swipe fix.
 14. Added plans, questions, attachments, retry, run status and Stop.
-15. Added mobile-style work groups, the last-five window, inline images,
-    image zoom, auto refresh and the refresh setting.
+15. Added mobile-style work groups, the last-five window, inline images and
+    image zoom.
 16. Added subagent cards, the waiting-command state and a best-effort
     completion notification.
+17. Added live thread updates over WebSocket and kept the poll as a fallback.
 
 ## Decisions
 
@@ -136,15 +137,33 @@ as the head and the rest as skipped. The head height includes the children
 only when expanded. The transcript opens on the last five non-work messages.
 **Load older messages** moves the window back by ten items.
 
-### Auto refresh is a poll
+### Live updates use WebSocket
 
-There is no live transcript stream in the app. While a thread is working,
-`thread_refresh_tick()` downloads the full transcript every `refresh_ms` and
-parses it again. A silent refresh keeps the old screen until the new data is
-ready. It pins to the bottom only when the user was at the bottom.
+The app subscribes to `orchestration.subscribeThread` while a thread is open.
+The device libcurl has no `ws` protocol, so `ws_open()` performs the upgrade
+by hand. A worker thread gets a ticket, opens the socket and sends the
+subscription request.
 
-The setting is in **Settings → Auto refresh**. It defaults to 5000 ms and
-accepts 100 to 600000 ms. It is saved in `config.json` as `refresh_ms`.
+A server frame is a signal. `stream_event` tells the main loop to fetch the
+transcript over HTTPS. The app discards the frame payload, so a large snapshot
+does not need a large buffer. The request uses `frameParts=1`; the server then
+splits a frame into parts of 48 KB. The main loop fetches at most once every
+1500 ms.
+
+The worker reconnects after 3 seconds if the socket closes. `stream_gen` stops
+the old worker when the user closes the thread or opens another one.
+
+The fallback poll is still there. `thread_refresh_tick()` downloads the
+transcript every `refresh_ms` while the thread is working. The setting is in
+**Settings → Fallback refresh**. It defaults to 5000 ms and accepts 100 to
+600000 ms. It is saved in `config.json` as `refresh_ms`.
+
+The test set the fallback to 60000 ms and opened a thread. New messages and
+the command state appeared within 25 seconds. The fallback poll was not due.
+
+A second test turned the reader network off, wrote a message, and turned the
+network on. The message appeared within 15 seconds after the network returned.
+The fallback poll was still not due.
 
 ### Inline images
 
@@ -371,7 +390,7 @@ with the project title `No project` is a no-project thread.
 ## Next steps
 
 1. Test the background notification on a real reader with multitasking.
-2. Replace polling with the `subscribeThread` WebSocket stream.
+2. Test the WebSocket reconnect on a real reader after a network drop.
 3. Test a live approval and a pending question.
 4. Check swipe, hold and the scrollbar on a physical device.
 
