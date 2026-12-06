@@ -75,8 +75,11 @@ The app also has its own icon in the reader's app library:
 - Open on the last five messages. Tap **Load older messages** for more.
 - Show image attachments as low-resolution thumbnails in the message.
   Tap one to open the full image. Double-tap the full image to zoom or fit.
-- Receive thread updates live over a WebSocket subscription while the thread
-  is open.
+- Receive list changes live over `orchestration.subscribeShell` while the
+  thread list is open. New threads, status changes and archived threads appear
+  without a refresh.
+- Receive thread updates live over `orchestration.subscribeThread` while the
+  thread is open. The snapshot and each event update the rows in place.
 - Keep a fallback refresh. The delay is set in Settings → Fallback refresh,
   from 100 ms to 10 minutes. The default is 5 seconds.
 - Show the thread title, project, machine, status and relative time.
@@ -110,8 +113,8 @@ The app also has its own icon in the reader's app library:
 ## What does not work yet
 
 - The composer sends text only. It does not send files or pictures.
-- Each live update downloads the full transcript. The stream signals a change;
-  it does not carry the message data.
+- An event that this build does not know, or a broken frame, makes the app read
+  the transcript over HTTPS once. The live path is the normal path.
 - This account had no pending approval or proposed plan during the test. The
   renderers and commands exist, but they were not exercised with real data.
 - Approve and Deny buttons are built from the server's approval options. No
@@ -212,18 +215,36 @@ payload. The server answers `Success` with a sequence number.
 
 ### Live thread updates
 
+While the thread list is open, the app keeps a second socket open and
+subscribes:
+
+```text
+orchestration.subscribeShell {"omitIdleSubagents": true, "omitOlderSettled": true}
+```
+
+The first frame is the shell snapshot. Later frames are `thread.updated`,
+`thread.removed`, `project.updated` and `project.removed` items. The app
+applies each item to a private copy of the list, then the screen copies it.
+Working, Done, Snoozed, Settled and Archived all follow the same rules as the
+HTTP shell fetch.
+
 While a thread is open, the app keeps the socket open and subscribes:
 
 ```text
 orchestration.subscribeThread {"threadId": "<threadId>"}
 ```
 
-Each server frame tells the app that the thread changed. The app then fetches
-the transcript over HTTPS. The frame is a signal, not the message data. The
-subscription uses `frameParts=1`, so the server splits a large snapshot into
-parts of 48 KB.
+The first frame is a bounded snapshot. The app merges its rows by item id, so
+the older rows from the first load stay. Later `turn-item.updated` and
+`message.updated` events replace one row. A new item is placed by its ordinal.
+The last-five window, the scroll position and the Load older row are kept.
 
-If the socket closes, the app reconnects after 3 seconds. The fallback refresh
+Both subscriptions use `frameParts=1`, so the server splits a large frame into
+parts of 48 KB. The app joins the parts before it parses them.
+
+If a socket closes, the app reconnects after 3 seconds. It asks for a fresh
+snapshot, because it does not keep a resume cursor. The HTTP fetch still runs
+for an unknown event, a bad frame, or a failed parse. The fallback refresh
 still runs while the agent works.
 
 ### Thread actions

@@ -249,15 +249,20 @@ bottom.
 
 The open thread keeps a WebSocket subscription to
 `orchestration.subscribeThread`. `start_thread_stream()` gets a one-time
-ticket and opens the manual TLS upgrade. Each server frame sets
-`stream_event`. `notify_poll()` fetches the transcript over HTTP at most once
-every 1500 ms. The frame payload is discarded, so a large snapshot cannot
-overflow a buffer. The request sets `frameParts=1`, so the server splits a
-large frame into parts of 48 KB.
+ticket and opens the manual TLS upgrade. The worker joins the parts of each
+frame and queues the whole frame. The UI thread applies it. A snapshot merges
+its rows by item id, so the older rows stay. Each event replaces one row. The
+request sets `frameParts=1`, so the server splits a large frame into parts of
+48 KB. A frame is a data source now, not only a signal.
+
+The list keeps a second subscription to `orchestration.subscribeShell` while
+it is visible. The worker applies the snapshot and later `thread.updated`,
+`thread.removed`, `project.updated` and `project.removed` items to a private
+copy. `shell_shadow_take()` copies that copy to the screen list.
 
 The stream reconnects after 3 seconds when the connection closes. Closing the
 thread or opening another thread increments `stream_gen`; the old worker
-stops.
+stops. `shell_gen` does the same for the list.
 
 `app.refresh_ms` is the fallback poll. It comes from Settings and from
 `refresh_ms` in `config.json`. The default is 5000 ms. The range is 100 to
@@ -406,8 +411,9 @@ circle, and cancel when the finger moves. Read
 - Swipe scrolling is checked on the emulator, not on a physical device.
 - A follow-up sent during a run is queued. The app marks it "Queued" and the
   message joins the transcript after the current turn.
-- The live stream still downloads the full transcript for each update. The
-  fallback poll is a second path to the same data.
+- The live path applies the snapshot and the events. The app reads the full
+  transcript over HTTP only for an unknown event, a bad frame, or a failed
+  parse. The fallback poll is a second path to the same data.
 - The stream and its reconnect after a network drop were tested on the
   emulator with a 60 second fallback. A server restart was not tested.
 - The emulator has no multitasking, so `IsTaskActive()` is always 1 and the

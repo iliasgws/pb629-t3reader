@@ -110,8 +110,8 @@ static int boot_checked;
 #define MAX_THREADS 80
 #define MAX_PROJECTS 80
 typedef struct {
-    char id[64];
-    char project_id[64];
+    char id[128];
+    char project_id[128];
     char title[160];
     char project[96];
     char updated[32];
@@ -127,7 +127,7 @@ typedef struct {
 
 static thread_row threads[MAX_THREADS];
 static int thread_count;
-static struct { char id[64]; char title[96]; } projects[MAX_PROJECTS];
+static struct { char id[128]; char title[96]; } projects[MAX_PROJECTS];
 static int project_count;
 static int scroll_y;
 static int content_height;
@@ -145,7 +145,7 @@ static int card_h[MAX_THREADS];
 static int card_count;
 static struct {
     int y;
-    char id[64];
+    char id[128];
     char label[96];
 } proj_rows[80];
 static int proj_row_count;
@@ -200,24 +200,26 @@ typedef struct {
     char *text;
     char *detail;
     char time[24];
-    char message_id[40];
-    char request_id[80];
-    char question_id[80];
+    char item_id[512];
+    int ordinal;
+    char message_id[128];
+    char request_id[128];
+    char question_id[128];
     char question[240];
     char options[4][80];
     char option_ids[4][40];
     int option_count;
     int multi_select;
     int allow_custom;
-    char run_id[160];
+    char run_id[200];
     char start_iso[32];
     char end_iso[32];
     char group_summary[96];
     char attach_id[120];
     char attach_name[128];
     char attach_mime[64];
-    char child_thread[120];
-    char subagent_title[120];
+    char child_thread[128];
+    char subagent_title[128];
     ibitmap *thumb;
     int subagent_working;
     int can_retry;
@@ -256,15 +258,15 @@ typedef enum {
 typedef struct {
     int x, y, w, h;
     chat_zone_kind kind;
-    char request_id[80];
+    char request_id[128];
     char value[128];
-    char question_id[80];
-    char run_id[160];
+    char question_id[128];
+    char run_id[200];
     char attach_id[120];
     char attach_name[128];
     char attach_mime[64];
-    char child_thread[120];
-    char child_title[120];
+    char child_thread[128];
+    char child_title[128];
     int child_working;
 } chat_zone;
 
@@ -296,8 +298,12 @@ static volatile int notify_pending;
 static volatile int stream_gen;
 static volatile int stream_event;
 static long last_stream_fetch;
-static char pending_question_id[80];
-static char pending_request_id[80];
+static int stream_run_ordinal;
+static char parse_item_id[512];
+static char parse_message_id[128];
+static int parse_ordinal;
+static char pending_question_id[128];
+static char pending_request_id[128];
 static int chat_visible_start;
 static int chat_latest_window;
 static int chat_reset_view;
@@ -325,7 +331,7 @@ enum {
     ACT_SNOOZE_WEEK, ACT_SNOOZE_BACK, ACT_CANCEL, ACT_SHEET
 };
 static int sheet_thread = -1;
-static char sheet_id[80];
+static char sheet_id[128];
 static int sheet_page; /* 0 main, 1 snooze, 2 delete */
 static char sheet_error[240];
 static char sheet_rename[200];
@@ -374,6 +380,9 @@ static void load_thumbnails(void);
 static void thread_refresh_tick(void);
 static void fetch_threads(void);
 static void fetch_transcript(const char *thread_id);
+static void ensure_shell_stream(void);
+static void shell_shadow_take(void);
+static void thread_apply_pending(void);
 static long now_ms(void);
 static int chat_max_scroll(void);
 static int inside(int x, int y, int rx, int ry, int rw, int rh);
@@ -1413,7 +1422,7 @@ static int tok_str(const char *js, jsmntok_t *t, char *out, size_t size)
 
 typedef struct {
     int gen;
-    char id[80];
+    char id[128];
     char title[160];
 } watch_job;
 
@@ -1454,7 +1463,7 @@ static int fetch_thread_working(const char *thread_id)
         for (int i = ai + 1; i < n && t[i].start < ta->end; i++) {
             if (t[i].parent != ai || t[i].type != JSMN_OBJECT)
                 continue;
-            char id[80] = "";
+            char id[128] = "";
             tok_str(body, obj_get(body, t, n, i, "id"), id, sizeof(id));
             if (strcmp(id, thread_id) != 0)
                 continue;
@@ -1517,20 +1526,10 @@ static void start_watch(void)
 static void notify_poll(void)
 {
     SetWeakTimer("notifypoll", notify_poll, 500);
-    if (stream_event && app.status == ST_THREAD && cur_valid && !chat_sending &&
-        !hold_active && (chat_state == 1 || chat_state == 3)) {
-        long now = now_ms();
-        if (now - last_stream_fetch >= 1500) {
-            stream_event = 0;
-            last_stream_fetch = now;
-            int was_bottom = chat_scroll >= chat_max_scroll() - 8;
-            if (was_bottom && chat_latest_window)
-                chat_reset_view = 1;
-            chat_silent_refresh = 1;
-            fetch_transcript(cur_thread.id);
-            chat_silent_refresh = 0;
-        }
-    }
+    if (app.status == ST_THREAD && cur_valid)
+        thread_apply_pending();
+    ensure_shell_stream();
+    shell_shadow_take();
     if (!notify_pending)
         return;
     notify_pending = 0;
@@ -2131,6 +2130,9 @@ static void chat_ensure_queued(const char *text, const char *message_id)
         return;
     parse_start_iso[0] = 0;
     parse_end_iso[0] = 0;
+    parse_item_id[0] = 0;
+    parse_message_id[0] = 0;
+    parse_ordinal = -1;
     int before = chat_count;
     if (!chat_add(CK_USER, copy, NULL, "", 0))
         return;
@@ -2163,6 +2165,11 @@ static int chat_add(chat_kind kind, char *text, char *detail, char *time, int fa
     item->failed = failed;
     if (time)
         copy_text(item->time, sizeof(item->time), time);
+    if (parse_item_id[0])
+        copy_text(item->item_id, sizeof(item->item_id), parse_item_id);
+    if (parse_message_id[0])
+        copy_text(item->message_id, sizeof(item->message_id), parse_message_id);
+    item->ordinal = parse_ordinal;
     if (parse_start_iso[0])
         copy_text(item->start_iso, sizeof(item->start_iso), parse_start_iso);
     if (parse_end_iso[0])
@@ -2312,6 +2319,18 @@ static void parse_chat_item(const char *js, jsmntok_t *t, int n, int obj)
     item_time_text(js, t, n, obj, time, sizeof(time));
     parse_start_iso[0] = 0;
     parse_end_iso[0] = 0;
+    parse_item_id[0] = 0;
+    parse_message_id[0] = 0;
+    parse_ordinal = -1;
+    tok_str(js, obj_get(js, t, n, obj, "id"), parse_item_id, sizeof(parse_item_id));
+    tok_str(js, obj_get(js, t, n, obj, "messageId"), parse_message_id,
+            sizeof(parse_message_id));
+    jsmntok_t *ord = obj_get(js, t, n, obj, "ordinal");
+    if (ord && ord->type == JSMN_PRIMITIVE) {
+        char nb[24];
+        if (tok_str(js, ord, nb, sizeof(nb)))
+            parse_ordinal = atoi(nb);
+    }
     jsmntok_t *ps = obj_get(js, t, n, obj, "startedAt");
     if (!ps || ps->type != JSMN_STRING)
         ps = obj_get(js, t, n, obj, "updatedAt");
@@ -2952,6 +2971,482 @@ static void fetch_transcript(const char *thread_id)
     redraw();
 }
 
+/* ------------------------------------------------------------------ */
+/* Live thread updates (orchestration.subscribeThread)                */
+/* ------------------------------------------------------------------ */
+
+#define THREAD_FRAME_MAX 48
+#define THREAD_FRAME_MAX_BYTES (8 * 1024 * 1024)
+
+typedef struct {
+    char *json;
+    int gen;
+} thread_frame;
+
+static thread_frame thread_frames[THREAD_FRAME_MAX];
+static int thread_frame_head;
+static int thread_frame_tail;
+static pthread_mutex_t thread_frame_lock = PTHREAD_MUTEX_INITIALIZER;
+static volatile int thread_need_http;
+
+static jsmntok_t *big_json_parse(const char *json, int *count)
+{
+    size_t len = strlen(json);
+    size_t cap = len / 2 + 4096;
+    if (cap < 16384)
+        cap = 16384;
+    jsmntok_t *t = (jsmntok_t *)malloc(sizeof(jsmntok_t) * cap);
+    if (!t)
+        return NULL;
+    jsmn_parser parser;
+    jsmn_init(&parser);
+    int n = jsmn_parse(&parser, json, len, t, (unsigned int)cap);
+    if (n < 1) {
+        free(t);
+        return NULL;
+    }
+    *count = n;
+    return t;
+}
+
+static void thread_frame_push(char *json, int gen)
+{
+    pthread_mutex_lock(&thread_frame_lock);
+    int next = (thread_frame_tail + 1) % THREAD_FRAME_MAX;
+    if (next == thread_frame_head) {
+        /* The screen fell behind. Drop the frame and let HTTP catch up. */
+        free(json);
+        thread_need_http = 1;
+    } else {
+        thread_frames[thread_frame_tail].json = json;
+        thread_frames[thread_frame_tail].gen = gen;
+        thread_frame_tail = next;
+    }
+    pthread_mutex_unlock(&thread_frame_lock);
+}
+
+static char *thread_frame_pop(int *gen)
+{
+    char *json = NULL;
+    pthread_mutex_lock(&thread_frame_lock);
+    if (thread_frame_head != thread_frame_tail) {
+        json = thread_frames[thread_frame_head].json;
+        *gen = thread_frames[thread_frame_head].gen;
+        thread_frames[thread_frame_head].json = NULL;
+        thread_frame_head = (thread_frame_head + 1) % THREAD_FRAME_MAX;
+    }
+    pthread_mutex_unlock(&thread_frame_lock);
+    return json;
+}
+
+static void thread_frames_clear(void)
+{
+    pthread_mutex_lock(&thread_frame_lock);
+    while (thread_frame_head != thread_frame_tail) {
+        free(thread_frames[thread_frame_head].json);
+        thread_frames[thread_frame_head].json = NULL;
+        thread_frame_head = (thread_frame_head + 1) % THREAD_FRAME_MAX;
+    }
+    thread_frame_head = 0;
+    thread_frame_tail = 0;
+    pthread_mutex_unlock(&thread_frame_lock);
+}
+
+/* Replace one row in place, keeping the reader's expanded state. */
+static void thread_merge_row(int target, chat_item *fresh)
+{
+    chat_item *old = &chat_items[target];
+    fresh->expanded = old->expanded;
+    fresh->group_expanded = old->group_expanded;
+    if (!fresh->thumb && strcmp(fresh->attach_id, old->attach_id) == 0)
+        fresh->thumb = old->thumb;
+    free(old->text);
+    free(old->detail);
+    *old = *fresh;
+}
+
+/*
+ * A turn item updated on the server. The transcript row is rebuilt from the
+ * payload and placed by item id, or by ordinal when it is new.
+ */
+static int thread_upsert_item(const char *js, jsmntok_t *t, int n, int obj)
+{
+    int before = chat_count;
+    parse_chat_item(js, t, n, obj);
+    int added = chat_count - before;
+    if (added <= 0)
+        return 0;
+    if (added > 1) {
+        /* One item should make one row. Ask the server for the full view. */
+        thread_need_http = 1;
+        return 0;
+    }
+    chat_item fresh = chat_items[chat_count - 1];
+    chat_items[chat_count - 1].text = NULL;
+    chat_items[chat_count - 1].detail = NULL;
+    chat_count--;
+
+    int target = -1;
+    if (fresh.item_id[0]) {
+        for (int i = 0; i < chat_count; i++)
+            if (strcmp(chat_items[i].item_id, fresh.item_id) == 0) {
+                target = i;
+                break;
+            }
+    }
+    if (target < 0 && fresh.message_id[0]) {
+        for (int i = 0; i < chat_count; i++)
+            if (strcmp(chat_items[i].message_id, fresh.message_id) == 0) {
+                target = i;
+                break;
+            }
+    }
+    if (target >= 0) {
+        thread_merge_row(target, &fresh);
+        return 1;
+    }
+    if (chat_count >= MAX_CHAT_ITEMS)
+        return 0;
+    int pos = chat_count;
+    if (fresh.ordinal >= 0) {
+        while (pos > 0) {
+            int prev = chat_items[pos - 1].ordinal;
+            if (prev < 0 || prev <= fresh.ordinal)
+                break;
+            pos--;
+        }
+    }
+    if (pos < chat_count)
+        memmove(&chat_items[pos + 1], &chat_items[pos],
+                sizeof(chat_item) * (size_t)(chat_count - pos));
+    chat_items[pos] = fresh;
+    chat_count++;
+    return 1;
+}
+
+static int thread_upsert_message(const char *js, jsmntok_t *t, int n, int obj)
+{
+    char id[80] = "";
+    tok_str(js, obj_get(js, t, n, obj, "id"), id, sizeof(id));
+    if (!id[0])
+        return 0;
+    char role[24] = "";
+    tok_str(js, obj_get(js, t, n, obj, "role"), role, sizeof(role));
+    if (strcmp(role, "user") != 0 && strcmp(role, "assistant") != 0)
+        return 0;
+    char *text = tok_unescape(js, obj_get(js, t, n, obj, "text"));
+    if (!text || !text[0]) {
+        free(text);
+        return 0;
+    }
+    chat_kind kind = strcmp(role, "user") == 0 ? CK_USER : CK_ASSISTANT;
+    if (kind == CK_ASSISTANT)
+        clean_markdown(text);
+    else
+        strip_image_markdown(text);
+    char when[24] = "";
+    char iso[48] = "";
+    if (tok_str(js, obj_get(js, t, n, obj, "updatedAt"), iso, sizeof(iso)) ||
+        tok_str(js, obj_get(js, t, n, obj, "createdAt"), iso, sizeof(iso)))
+        rel_time(iso, when, sizeof(when));
+
+    for (int i = 0; i < chat_count; i++) {
+        if (strcmp(chat_items[i].message_id, id) != 0)
+            continue;
+        free(chat_items[i].text);
+        chat_items[i].text = text;
+        chat_items[i].kind = kind;
+        if (when[0])
+            copy_text(chat_items[i].time, sizeof(chat_items[i].time), when);
+        return 1;
+    }
+    if (chat_count >= MAX_CHAT_ITEMS) {
+        free(text);
+        return 0;
+    }
+    parse_start_iso[0] = 0;
+    parse_end_iso[0] = 0;
+    parse_item_id[0] = 0;
+    parse_message_id[0] = 0;
+    parse_ordinal = -1;
+    int before = chat_count;
+    if (!chat_add(kind, text, NULL, when, 0))
+        return 0;
+    copy_text(chat_items[before].message_id, sizeof(chat_items[before].message_id), id);
+    return 1;
+}
+
+static int run_status_active(const char *status)
+{
+    return strcmp(status, "preparing") == 0 || strcmp(status, "starting") == 0 ||
+           strcmp(status, "running") == 0 || strcmp(status, "waiting") == 0;
+}
+
+static int thread_apply_run(const char *js, jsmntok_t *t, int n, int obj)
+{
+    int ordinal = 0;
+    jsmntok_t *ord = obj_get(js, t, n, obj, "ordinal");
+    char nb[24] = "";
+    if (ord && ord->type == JSMN_PRIMITIVE && tok_str(js, ord, nb, sizeof(nb)))
+        ordinal = atoi(nb);
+    if (ordinal < stream_run_ordinal)
+        return 0;
+    char status[24] = "";
+    tok_str(js, obj_get(js, t, n, obj, "status"), status, sizeof(status));
+    if (!status[0])
+        return 0;
+    stream_run_ordinal = ordinal;
+    int active = run_status_active(status);
+    if (cur_valid && cur_thread.working != active) {
+        cur_thread.working = active;
+        return 1;
+    }
+    return 0;
+}
+
+static int thread_apply_event(const char *js, jsmntok_t *t, int n, int obj)
+{
+    char type[80] = "";
+    tok_str(js, obj_get(js, t, n, obj, "type"), type, sizeof(type));
+    jsmntok_t *payload = obj_get(js, t, n, obj, "payload");
+    if (!type[0])
+        return 0;
+    if (strcmp(type, "turn-item.updated") == 0)
+        return payload && payload->type == JSMN_OBJECT
+                   ? thread_upsert_item(js, t, n, (int)(payload - t))
+                   : 0;
+    if (strcmp(type, "message.updated") == 0)
+        return payload && payload->type == JSMN_OBJECT
+                   ? thread_upsert_message(js, t, n, (int)(payload - t))
+                   : 0;
+    if (strcmp(type, "run.updated") == 0 || strcmp(type, "run.created") == 0)
+        return payload && payload->type == JSMN_OBJECT
+                   ? thread_apply_run(js, t, n, (int)(payload - t))
+                   : 0;
+    if (strcmp(type, "thread.metadata-updated") == 0 ||
+        strcmp(type, "thread.created") == 0) {
+        if (payload && payload->type == JSMN_OBJECT) {
+            char title[160] = "";
+            tok_str(js, obj_get(js, t, n, (int)(payload - t), "title"), title,
+                    sizeof(title));
+            if (title[0] && cur_valid && strcmp(title, cur_thread.title) != 0) {
+                copy_text(cur_thread.title, sizeof(cur_thread.title), title);
+                return 1;
+            }
+        }
+        return 0;
+    }
+    if (strncmp(type, "thread.", 7) == 0)
+        return 0;
+    if (strcmp(type, "runtime-request.updated") == 0 ||
+        strcmp(type, "plan.updated") == 0 ||
+        strcmp(type, "subagent.updated") == 0 ||
+        strcmp(type, "node.updated") == 0 ||
+        strcmp(type, "run.output-submitted") == 0 ||
+        strcmp(type, "run.background-work-cancelled") == 0 ||
+        strncmp(type, "provider-", 9) == 0 ||
+        strncmp(type, "run-attempt.", 12) == 0 ||
+        strncmp(type, "checkpoint", 10) == 0 ||
+        strncmp(type, "context-", 8) == 0)
+        return 0;
+    /* An event this build does not know. Let HTTP show the full state. */
+    thread_need_http = 1;
+    return 0;
+}
+
+static int thread_apply_snapshot(const char *js, jsmntok_t *t, int n, int obj)
+{
+    jsmntok_t *projection = obj_get(js, t, n, obj, "projection");
+    if (!projection || projection->type != JSMN_OBJECT)
+        return 0;
+    int pi = (int)(projection - t);
+    int silent = chat_count > 0;
+    int merge = silent && !chat_reset_view;
+
+    if (!merge) {
+        chat_clear();
+        active_run_id[0] = 0;
+    }
+    jsmntok_t *items = obj_get(js, t, n, pi, "visibleTurnItems");
+    if (items && items->type == JSMN_ARRAY) {
+        int ai = (int)(items - t);
+        for (int i = ai + 1; i < n && t[i].start < items->end; i++) {
+            if (t[i].parent != ai || t[i].type != JSMN_OBJECT)
+                continue;
+            jsmntok_t *inside = obj_get(js, t, n, i, "item");
+            if (!inside || inside->type != JSMN_OBJECT)
+                continue;
+            if (merge)
+                thread_upsert_item(js, t, n, (int)(inside - t));
+            else
+                parse_chat_item(js, t, n, (int)(inside - t));
+        }
+    }
+
+    jsmntok_t *runs = obj_get(js, t, n, pi, "runs");
+    if (runs && runs->type == JSMN_ARRAY) {
+        int ai = (int)(runs - t);
+        int best = -1, best_ord = -1;
+        char best_status[24] = "";
+        for (int i = ai + 1; i < n && t[i].start < runs->end; i++) {
+            if (t[i].parent != ai || t[i].type != JSMN_OBJECT)
+                continue;
+            char nb[24] = "";
+            jsmntok_t *ord = obj_get(js, t, n, i, "ordinal");
+            int o = 0;
+            if (ord && ord->type == JSMN_PRIMITIVE && tok_str(js, ord, nb, sizeof(nb)))
+                o = atoi(nb);
+            if (o >= best_ord) {
+                best_ord = o;
+                best = i;
+            }
+        }
+        if (best >= 0) {
+            tok_str(js, obj_get(js, t, n, best, "status"), best_status,
+                    sizeof(best_status));
+            stream_run_ordinal = best_ord;
+            if (cur_valid)
+                cur_thread.working = run_status_active(best_status);
+        }
+    }
+
+    jsmntok_t *th = obj_get(js, t, n, pi, "thread");
+    if (th && th->type == JSMN_OBJECT && cur_valid) {
+        char title[160] = "";
+        tok_str(js, obj_get(js, t, n, (int)(th - t), "title"), title, sizeof(title));
+        if (title[0])
+            copy_text(cur_thread.title, sizeof(cur_thread.title), title);
+    }
+
+    if (merge) {
+        /* The snapshot covers recent rows. Keep the older rows already shown. */
+        chat_recalc();
+        if (chat_count == 0) {
+            chat_state = 3;
+            chat_scroll = 0;
+        } else {
+            chat_state = 1;
+            int max = chat_max_scroll();
+            if (chat_scroll > max)
+                chat_scroll = max;
+            if (chat_scroll < 0)
+                chat_scroll = 0;
+        }
+        return 1;
+    }
+
+    int seen = 0;
+    int start = 0;
+    for (int i = chat_count - 1; i >= 0; i--) {
+        if (is_work_item(&chat_items[i]))
+            continue;
+        seen++;
+        if (seen >= 5) {
+            start = i;
+            break;
+        }
+    }
+    chat_visible_start = start;
+    chat_latest_window = 1;
+    chat_reset_view = 0;
+
+    load_thumbnails();
+    chat_recalc();
+    if (chat_count == 0) {
+        chat_state = 3;
+        chat_scroll = 0;
+    } else {
+        chat_state = 1;
+        chat_scroll = chat_max_scroll();
+        int max = chat_max_scroll();
+        if (chat_scroll > max)
+            chat_scroll = max;
+        if (chat_scroll < 0)
+            chat_scroll = 0;
+    }
+    return 1;
+}
+
+/* Apply one complete RPC frame. Returns 1 when the transcript changed. */
+static int thread_apply_json(char *json)
+{
+    int count = 0;
+    jsmntok_t *t = big_json_parse(json, &count);
+    if (!t) {
+        thread_need_http = 1;
+        return 0;
+    }
+    char tag[32] = "";
+    tok_str(json, obj_get(json, t, count, 0, "_tag"), tag, sizeof(tag));
+    int changed = 0;
+    if (strcmp(tag, "Chunk") == 0) {
+        jsmntok_t *vals = obj_get(json, t, count, 0, "values");
+        if (vals && vals->type == JSMN_ARRAY) {
+            int ai = (int)(vals - t);
+            for (int i = ai + 1; i < count && t[i].start < vals->end; i++) {
+                if (t[i].parent != ai || t[i].type != JSMN_OBJECT)
+                    continue;
+                char kind[32] = "";
+                tok_str(json, obj_get(json, t, count, i, "kind"), kind, sizeof(kind));
+                if (strcmp(kind, "snapshot") == 0) {
+                    changed |= thread_apply_snapshot(json, t, count, i);
+                } else if (strcmp(kind, "event") == 0) {
+                    jsmntok_t *ev = obj_get(json, t, count, i, "event");
+                    if (ev && ev->type == JSMN_OBJECT)
+                        changed |= thread_apply_event(json, t, count, (int)(ev - t));
+                } else if (strcmp(kind, "unknown-event") == 0) {
+                    thread_need_http = 1;
+                }
+            }
+        }
+    } else if (tag[0] && strcmp(tag, "Exit") != 0 && strcmp(tag, "Pong") != 0) {
+        thread_need_http = 1;
+    }
+    free(t);
+    return changed;
+}
+
+/* UI thread: apply every frame the worker buffered. */
+static void thread_apply_pending(void)
+{
+    if (app.status != ST_THREAD || !cur_valid || chat_sending || hold_active)
+        return;
+    int changed = 0;
+    for (;;) {
+        int gen = -1;
+        char *json = thread_frame_pop(&gen);
+        if (!json)
+            break;
+        if (gen == stream_gen)
+            changed |= thread_apply_json(json);
+        free(json);
+    }
+    if (changed) {
+        chat_recalc();
+        int max = chat_max_scroll();
+        if (chat_scroll > max)
+            chat_scroll = max;
+        if (chat_scroll < 0)
+            chat_scroll = 0;
+    }
+    if (thread_need_http) {
+        long now = now_ms();
+        if (now - last_stream_fetch >= 1500) {
+            thread_need_http = 0;
+            last_stream_fetch = now;
+            int was_bottom = chat_scroll >= chat_max_scroll() - 8;
+            if (was_bottom && chat_latest_window)
+                chat_reset_view = 1;
+            chat_silent_refresh = 1;
+            fetch_transcript(cur_thread.id);
+            chat_silent_refresh = 0;
+            return;
+        }
+    }
+    if (changed)
+        redraw();
+}
+
 static void make_uuid(char *out)
 {
     unsigned char b[16];
@@ -3070,10 +3565,15 @@ static int ws_send_frame(CURL *curl, int opcode, const char *payload, size_t len
  * The device libcurl is built without the ws/wss protocols. It does speak
  * HTTPS, so open a TLS connection with CONNECT_ONLY and do the WebSocket
  * upgrade and framing here.
+ *
+ * The 101 answer can arrive in the same read as the first WebSocket frame, so
+ * the bytes after the header go back to the caller in `pre`.
  */
 static int ws_open(CURL *curl, const char *host, const char *path, char *err,
-                   size_t err_size)
+                   size_t err_size, char *pre, size_t pre_cap, size_t *pre_len)
 {
+    if (pre_len)
+        *pre_len = 0;
     char url[4600];
     snprintf(url, sizeof(url), "%s%s", app.base, path);
     struct curl_slist *headers = NULL;
@@ -3172,16 +3672,12 @@ static int ws_open(CURL *curl, const char *host, const char *path, char *err,
     /* Bytes after the header are already WebSocket frames. */
     char *hend = strstr(resp, "\r\n\r\n");
     size_t prelen = used - (size_t)(hend + 4 - resp);
-    if (prelen) {
-        /* Keep them in the caller's read buffer through a small static handoff. */
-        memmove(resp, hend + 4, prelen);
-        resp[prelen] = 0;
-        used = prelen;
-    } else {
-        used = 0;
+    if (prelen && pre && pre_cap && pre_len) {
+        if (prelen > pre_cap)
+            prelen = pre_cap;
+        memcpy(pre, hend + 4, prelen);
+        *pre_len = prelen;
     }
-    /* A short upgrade answer cannot carry a whole Exit here, so drop stray bytes. */
-    (void)used;
     return 1;
 }
 
@@ -3243,7 +3739,9 @@ static int ws_exchange(const char *request, char *reply, size_t reply_cap, char 
         copy_text(err, err_size, "could not start the WebSocket");
         return 0;
     }
-    if (!ws_open(curl, host, path, err, err_size)) {
+    char pre[8192];
+    size_t prelen = 0;
+    if (!ws_open(curl, host, path, err, err_size, pre, sizeof(pre), &prelen)) {
         curl_easy_cleanup(curl);
         return 0;
     }
@@ -3255,6 +3753,10 @@ static int ws_exchange(const char *request, char *reply, size_t reply_cap, char 
 
     char rbuf[65536];
     size_t used = 0;
+    if (prelen > sizeof(rbuf))
+        prelen = sizeof(rbuf);
+    memcpy(rbuf, pre, prelen);
+    used = prelen;
     size_t out_len = 0;
     int answered = 0;
     time_t deadline = time(NULL) + 30;
@@ -3723,7 +4225,7 @@ static int ws_dispatch_message(const char *thread_id, const char *text, char *me
 
 typedef struct {
     int gen;
-    char id[80];
+    char id[128];
 } stream_job;
 
 static int stream_wait_gen(int gen, int seconds)
@@ -3736,11 +4238,21 @@ static int stream_wait_gen(int gen, int seconds)
     return gen == stream_gen;
 }
 
-static int stream_read_exact(CURL *curl, char *buf, size_t need, int gen)
+typedef struct {
+    char *data;
+    size_t len;
+    size_t pos;
+} ws_pre_buf;
+
+/* Read exactly `need` bytes, taking the upgrade leftovers first. */
+static int ws_read_exact(CURL *curl, ws_pre_buf *pre, char *buf, size_t need,
+                         volatile int *genp, int gen)
 {
     size_t used = 0;
+    while (used < need && pre && pre->pos < pre->len)
+        buf[used++] = pre->data[pre->pos++];
     while (used < need) {
-        if (gen != stream_gen)
+        if (*genp != gen)
             return 0;
         size_t got = 0;
         int r = ws_raw_recv(curl, buf + used, need - used, &got, 1000);
@@ -3753,10 +4265,114 @@ static int stream_read_exact(CURL *curl, char *buf, size_t need, int gen)
     return 1;
 }
 
+/* Append bytes to a growable frame buffer. Returns 0 on a full or bad buffer. */
+static int frame_append(char **buf, size_t *len, size_t *cap, const char *data,
+                        size_t n)
+{
+    if (*len + n + 1 > THREAD_FRAME_MAX_BYTES)
+        return 0;
+    if (*len + n + 1 > *cap) {
+        size_t next = *cap ? *cap : 8192;
+        while (next < *len + n + 1)
+            next *= 2;
+        char *grown = (char *)realloc(*buf, next);
+        if (!grown)
+            return 0;
+        *buf = grown;
+        *cap = next;
+    }
+    memcpy(*buf + *len, data, n);
+    *len += n;
+    (*buf)[*len] = 0;
+    return 1;
+}
+
 /*
- * The subscription is a signal, not a data source. The app fetches the
- * transcript over HTTP when a frame arrives, so frame payloads are discarded.
- * Large snapshots can be many megabytes and must not fill a fixed buffer.
+ * Read one whole WebSocket message. Returns a malloc'd, NUL-terminated
+ * payload. Sets `closed` on a close frame or a broken socket.
+ */
+static char *ws_read_message(CURL *curl, ws_pre_buf *pre, volatile int *genp,
+                             int gen, size_t *out_len, int *closed)
+{
+    *out_len = 0;
+    for (int round = 0; round < 8; round++) {
+        unsigned char hdr[2];
+        if (!ws_read_exact(curl, pre, (char *)hdr, 2, genp, gen))
+            return NULL;
+        int fin = hdr[0] & 0x80;
+        int op = hdr[0] & 0x0f;
+        size_t len = hdr[1] & 0x7f;
+        if (len == 126) {
+            unsigned char ext[2];
+            if (!ws_read_exact(curl, pre, (char *)ext, 2, genp, gen))
+                return NULL;
+            len = ((size_t)ext[0] << 8) | ext[1];
+        } else if (len == 127) {
+            unsigned char ext[8];
+            if (!ws_read_exact(curl, pre, (char *)ext, 8, genp, gen))
+                return NULL;
+            unsigned long long big = 0;
+            for (int i = 0; i < 8; i++)
+                big = (big << 8) | ext[i];
+            if (big > THREAD_FRAME_MAX_BYTES)
+                return NULL;
+            len = (size_t)big;
+        }
+        unsigned char mask[4] = {0, 0, 0, 0};
+        int masked = hdr[1] & 0x80;
+        if (masked && !ws_read_exact(curl, pre, (char *)mask, 4, genp, gen))
+            return NULL;
+
+        if (op == 8) {
+            if (closed)
+                *closed = 1;
+            return NULL;
+        }
+        if (op == 9) {
+            if (len > 125)
+                return NULL;
+            char ping[125];
+            if (!ws_read_exact(curl, pre, ping, len, genp, gen))
+                return NULL;
+            if (masked)
+                for (size_t i = 0; i < len; i++)
+                    ping[i] = (char)(ping[i] ^ mask[i & 3]);
+            ws_send_frame(curl, 10, ping, len);
+            continue;
+        }
+        if (op != 1 && op != 0 && op != 2) {
+            /* Drop a control or unknown frame's payload and carry on. */
+            char sink[512];
+            size_t left = len;
+            while (left > 0) {
+                size_t part = left < sizeof(sink) ? left : sizeof(sink);
+                if (!ws_read_exact(curl, pre, sink, part, genp, gen))
+                    return NULL;
+                left -= part;
+            }
+            continue;
+        }
+        char *pay = (char *)malloc(len + 1);
+        if (!pay)
+            return NULL;
+        if (!ws_read_exact(curl, pre, pay, len, genp, gen)) {
+            free(pay);
+            return NULL;
+        }
+        if (masked)
+            for (size_t i = 0; i < len; i++)
+                pay[i] = (char)(pay[i] ^ mask[i & 3]);
+        pay[len] = 0;
+        *out_len = len;
+        (void)fin;
+        return pay;
+    }
+    return NULL;
+}
+
+/*
+ * The subscription carries the data now. A worker collects each complete
+ * RPC frame (joining the 48 KB parts) and the UI thread applies it.
  */
 static void *thread_stream_thread(void *arg)
 {
@@ -3808,12 +4424,15 @@ static void *thread_stream_thread(void *arg)
         if (!curl)
             break;
         char err[180];
-        if (!ws_open(curl, host, path, err, sizeof(err))) {
+        char pre[8192];
+        size_t prelen = 0;
+        if (!ws_open(curl, host, path, err, sizeof(err), pre, sizeof(pre), &prelen)) {
             curl_easy_cleanup(curl);
             if (!stream_wait_gen(job->gen, 3))
                 break;
             continue;
         }
+        ws_pre_buf source = {pre, prelen, 0};
         char esc_id[240];
         json_escape(job->id, esc_id, sizeof(esc_id));
         char request[600];
@@ -3833,67 +4452,37 @@ static void *thread_stream_thread(void *arg)
         }
 
         int closed = 0;
+        char *part = NULL;
+        size_t part_len = 0, part_cap = 0;
         while (job->gen == stream_gen && !closed) {
-            unsigned char hdr[2];
-            if (!stream_read_exact(curl, (char *)hdr, 2, job->gen))
+            size_t mlen = 0;
+            char *msg = ws_read_message(curl, &source, &stream_gen, job->gen, &mlen,
+                                        &closed);
+            if (!msg)
                 break;
-            int op = hdr[0] & 0x0f;
-            size_t len = hdr[1] & 0x7f;
-            if (len == 126) {
-                unsigned char ext[2];
-                if (!stream_read_exact(curl, (char *)ext, 2, job->gen))
-                    break;
-                len = ((size_t)ext[0] << 8) | ext[1];
-            } else if (len == 127) {
-                unsigned char ext[8];
-                if (!stream_read_exact(curl, (char *)ext, 8, job->gen))
-                    break;
-                unsigned long long big = 0;
-                for (int i = 0; i < 8; i++)
-                    big = (big << 8) | ext[i];
-                if (big > 64ull * 1024ull * 1024ull)
-                    break;
-                len = (size_t)big;
-            }
-            unsigned char mask[4] = {0, 0, 0, 0};
-            int masked = hdr[1] & 0x80;
-            if (masked && !stream_read_exact(curl, (char *)mask, 4, job->gen))
-                break;
-
-            if (op == 8) {
-                closed = 1;
+            int is_part = mlen > 0 && (unsigned char)msg[0] == 0x1e;
+            const char *body = is_part ? msg + 1 : msg;
+            size_t body_len = is_part ? mlen - 1 : mlen;
+            if (!frame_append(&part, &part_len, &part_cap, body, body_len)) {
+                free(msg);
+                free(part);
+                part = NULL;
+                part_len = part_cap = 0;
+                thread_need_http = 1;
                 break;
             }
-            if (op == 9) {
-                char ping[125];
-                if (len > sizeof(ping) ||
-                    !stream_read_exact(curl, ping, len, job->gen)) {
-                    closed = 1;
-                    break;
+            free(msg);
+            if (!is_part) {
+                char *whole = part ? part : strdup("");
+                part = NULL;
+                part_len = part_cap = 0;
+                if (whole) {
+                    thread_frame_push(whole, job->gen);
                 }
-                if (masked)
-                    for (size_t i = 0; i < len; i++)
-                        ping[i] = (char)(ping[i] ^ mask[i & 3]);
-                ws_send_frame(curl, 10, ping, len);
-                continue;
-            }
-
-            char sink[2048];
-            size_t left = len;
-            int ok = 1;
-            while (left > 0) {
-                size_t part = left < sizeof(sink) ? left : sizeof(sink);
-                if (!stream_read_exact(curl, sink, part, job->gen)) {
-                    ok = 0;
-                    break;
-                }
-                left -= part;
-            }
-            if (!ok)
-                break;
-            if (op == 1 || op == 0 || op == 2)
                 stream_event = 1;
+            }
         }
+        free(part);
         ws_send_frame(curl, 8, "", 0);
         curl_easy_cleanup(curl);
         if (job->gen != stream_gen)
@@ -3911,6 +4500,9 @@ static void start_thread_stream(void)
 {
     if (!cur_valid || !cur_thread.id[0])
         return;
+    thread_frames_clear();
+    thread_need_http = 0;
+    stream_run_ordinal = 0;
     stream_gen++;
     stream_event = 0;
     last_stream_fetch = now_ms();
@@ -3926,11 +4518,479 @@ static void start_thread_stream(void)
         free(job);
 }
 
+/* ------------------------------------------------------------------ */
+/* Live list updates (orchestration.subscribeShell)                   */
+/* ------------------------------------------------------------------ */
+
+#define MAX_SHELL_THREADS 160
+
+static volatile int shell_gen;
+static volatile int shell_running;
+static volatile int shell_reload;
+static pthread_mutex_t shell_lock = PTHREAD_MUTEX_INITIALIZER;
+static thread_row shell_threads[MAX_SHELL_THREADS];
+static int shell_thread_count;
+static struct {
+    char id[128];
+    char title[96];
+} shell_projects[MAX_PROJECTS];
+static int shell_project_count;
+static int shell_dirty;
+
+static const char *shell_project_title(const char *id)
+{
+    for (int i = 0; i < shell_project_count; i++)
+        if (strcmp(shell_projects[i].id, id) == 0)
+            return shell_projects[i].title;
+    return "No project";
+}
+
+static void shell_parse_thread(const char *js, jsmntok_t *t, int n, int obj,
+                               thread_row *r, int archived)
+{
+    memset(r, 0, sizeof(*r));
+    if (!tok_str(js, obj_get(js, t, n, obj, "id"), r->id, sizeof(r->id)))
+        return;
+    tok_str(js, obj_get(js, t, n, obj, "title"), r->title, sizeof(r->title));
+    tok_str(js, obj_get(js, t, n, obj, "projectId"), r->project_id,
+            sizeof(r->project_id));
+    tok_str(js, obj_get(js, t, n, obj, "updatedAt"), r->updated, sizeof(r->updated));
+    jsmntok_t *set = obj_get(js, t, n, obj, "settledAt");
+    jsmntok_t *sno = obj_get(js, t, n, obj, "snoozedUntil");
+    jsmntok_t *pin = obj_get(js, t, n, obj, "pinnedAt");
+    jsmntok_t *arc = obj_get(js, t, n, obj, "archivedAt");
+    jsmntok_t *done_run = obj_get(js, t, n, obj, "latestRunCompletedAt");
+    char st[32] = "", ar[32] = "";
+    tok_str(js, obj_get(js, t, n, obj, "status"), st, sizeof(st));
+    tok_str(js, obj_get(js, t, n, obj, "activityRunStatus"), ar, sizeof(ar));
+    r->settled = set && set->type == JSMN_STRING;
+    r->snoozed = sno && sno->type == JSMN_STRING;
+    r->pinned = pin && pin->type == JSMN_STRING;
+    r->archived = archived || (arc && arc->type == JSMN_STRING);
+    r->completed_run = done_run && done_run->type == JSMN_STRING;
+    r->working = strcmp(st, "running") == 0 || strcmp(ar, "running") == 0;
+    jsmntok_t *start = obj_get(js, t, n, obj, "activityRunStartedAt");
+    if (!tok_str(js, start, r->started, sizeof(r->started)))
+        tok_str(js, obj_get(js, t, n, obj, "latestRunStartedAt"), r->started,
+                sizeof(r->started));
+    copy_text(r->project, sizeof(r->project), shell_project_title(r->project_id));
+    copy_text(r->machine, sizeof(r->machine), app.label[0] ? app.label : "server");
+}
+
+static int thread_row_same(const thread_row *a, const thread_row *b)
+{
+    return strcmp(a->id, b->id) == 0 && strcmp(a->project_id, b->project_id) == 0 &&
+           strcmp(a->title, b->title) == 0 && strcmp(a->updated, b->updated) == 0 &&
+           strcmp(a->started, b->started) == 0 && strcmp(a->project, b->project) == 0 &&
+           strcmp(a->machine, b->machine) == 0 && a->settled == b->settled &&
+           a->snoozed == b->snoozed && a->pinned == b->pinned &&
+           a->archived == b->archived && a->completed_run == b->completed_run &&
+           a->working == b->working;
+}
+
+static int shell_find_thread(const char *id)
+{
+    for (int i = 0; i < shell_thread_count; i++)
+        if (strcmp(shell_threads[i].id, id) == 0)
+            return i;
+    return -1;
+}
+
+static void shell_upsert_thread(const char *js, jsmntok_t *t, int n, int obj,
+                                int archived)
+{
+    thread_row r;
+    shell_parse_thread(js, t, n, obj, &r, archived);
+    if (!r.id[0])
+        return;
+    int at = shell_find_thread(r.id);
+    if (at >= 0) {
+        if (!thread_row_same(&shell_threads[at], &r)) {
+            shell_threads[at] = r;
+            shell_dirty = 1;
+        }
+        return;
+    }
+    if (shell_thread_count >= MAX_SHELL_THREADS)
+        return;
+    shell_threads[shell_thread_count++] = r;
+    shell_dirty = 1;
+}
+
+static void shell_remove_thread(const char *id)
+{
+    if (!id || !id[0])
+        return;
+    for (int i = 0; i < shell_thread_count; i++)
+        if (strcmp(shell_threads[i].id, id) == 0) {
+            shell_threads[i] = shell_threads[shell_thread_count - 1];
+            shell_thread_count--;
+            shell_dirty = 1;
+            return;
+        }
+}
+
+static void shell_upsert_project(const char *js, jsmntok_t *t, int n, int obj)
+{
+    char id[128] = "";
+    if (!tok_str(js, obj_get(js, t, n, obj, "id"), id, sizeof(id)) || !id[0])
+        return;
+    char title[96] = "";
+    tok_str(js, obj_get(js, t, n, obj, "title"), title, sizeof(title));
+    for (int i = 0; i < shell_project_count; i++)
+        if (strcmp(shell_projects[i].id, id) == 0) {
+            if (strcmp(shell_projects[i].title, title) != 0) {
+                copy_text(shell_projects[i].title, sizeof(shell_projects[0].title),
+                          title);
+                shell_dirty = 1;
+            }
+            return;
+        }
+    if (shell_project_count >= MAX_PROJECTS)
+        return;
+    copy_text(shell_projects[shell_project_count].id,
+              sizeof(shell_projects[0].id), id);
+    copy_text(shell_projects[shell_project_count].title,
+              sizeof(shell_projects[0].title), title);
+    shell_project_count++;
+    shell_dirty = 1;
+}
+
+static void shell_remove_project(const char *id)
+{
+    for (int i = 0; i < shell_project_count; i++)
+        if (strcmp(shell_projects[i].id, id) == 0) {
+            shell_projects[i] = shell_projects[shell_project_count - 1];
+            shell_project_count--;
+            shell_dirty = 1;
+            return;
+        }
+}
+
+static int shell_array_threads(const char *js, jsmntok_t *t, int n, int arr,
+                               int archived)
+{
+    int count = 0;
+    if (!arr || t[arr].type != JSMN_ARRAY)
+        return 0;
+    for (int i = arr + 1; i < n && t[i].start < t[arr].end; i++) {
+        if (t[i].parent != arr || t[i].type != JSMN_OBJECT)
+            continue;
+        shell_upsert_thread(js, t, n, i, archived);
+        count++;
+    }
+    return count;
+}
+
+static void shell_apply_snapshot(const char *js, jsmntok_t *t, int n, int obj)
+{
+    jsmntok_t *snap = obj_get(js, t, n, obj, "snapshot");
+    if (!snap || snap->type != JSMN_OBJECT)
+        return;
+    int si = (int)(snap - t);
+    /* A second snapshot carries only resolved project identities. */
+    int project_only = obj_get(js, t, n, obj, "resolvedRepositoryIdentityRoots") != NULL;
+    jsmntok_t *pa = obj_get(js, t, n, si, "projects");
+    if (pa && pa->type == JSMN_ARRAY) {
+        if (!project_only)
+            shell_project_count = 0;
+        int ai = (int)(pa - t);
+        for (int i = ai + 1; i < n && t[i].start < pa->end; i++) {
+            if (t[i].parent != ai || t[i].type != JSMN_OBJECT)
+                continue;
+            char id[128] = "";
+            if (!tok_str(js, obj_get(js, t, n, i, "id"), id, sizeof(id)) || !id[0])
+                continue;
+            int at = -1;
+            for (int j = 0; j < shell_project_count; j++)
+                if (strcmp(shell_projects[j].id, id) == 0) {
+                    at = j;
+                    break;
+                }
+            if (at < 0) {
+                if (shell_project_count >= MAX_PROJECTS)
+                    continue;
+                at = shell_project_count++;
+                copy_text(shell_projects[at].id, sizeof(shell_projects[0].id), id);
+            }
+            char title[96] = "";
+            tok_str(js, obj_get(js, t, n, i, "title"), title, sizeof(title));
+            if (strcmp(shell_projects[at].title, title) != 0) {
+                copy_text(shell_projects[at].title,
+                          sizeof(shell_projects[0].title), title);
+                shell_dirty = 1;
+            }
+        }
+        shell_dirty = 1;
+    }
+    if (project_only)
+        return;
+    shell_thread_count = 0;
+    jsmntok_t *active = obj_get(js, t, n, si, "threads");
+    if (active && active->type == JSMN_ARRAY)
+        shell_array_threads(js, t, n, (int)(active - t), 0);
+    jsmntok_t *archived = obj_get(js, t, n, si, "archivedThreads");
+    if (archived && archived->type == JSMN_ARRAY)
+        shell_array_threads(js, t, n, (int)(archived - t), 1);
+    shell_dirty = 1;
+}
+
+static void shell_apply_json(char *json)
+{
+    int count = 0;
+    jsmntok_t *t = big_json_parse(json, &count);
+    if (!t) {
+        shell_reload = 1;
+        return;
+    }
+    char tag[32] = "";
+    tok_str(json, obj_get(json, t, count, 0, "_tag"), tag, sizeof(tag));
+    if (strcmp(tag, "Chunk") == 0) {
+        jsmntok_t *vals = obj_get(json, t, count, 0, "values");
+        if (vals && vals->type == JSMN_ARRAY) {
+            int ai = (int)(vals - t);
+            for (int i = ai + 1; i < count && t[i].start < vals->end; i++) {
+                if (t[i].parent != ai || t[i].type != JSMN_OBJECT)
+                    continue;
+                char kind[40] = "";
+                tok_str(json, obj_get(json, t, count, i, "kind"), kind,
+                        sizeof(kind));
+                if (strcmp(kind, "snapshot") == 0) {
+                    shell_apply_snapshot(json, t, count, i);
+                } else if (strcmp(kind, "thread.updated") == 0) {
+                    char loc[24] = "";
+                    tok_str(json, obj_get(json, t, count, i, "location"), loc,
+                            sizeof(loc));
+                    jsmntok_t *th = obj_get(json, t, count, i, "thread");
+                    if (th && th->type == JSMN_OBJECT)
+                        shell_upsert_thread(json, t, count, (int)(th - t),
+                                            strcmp(loc, "archive") == 0);
+                } else if (strcmp(kind, "thread.removed") == 0) {
+                    char id[128] = "";
+                    tok_str(json, obj_get(json, t, count, i, "threadId"), id,
+                            sizeof(id));
+                    shell_remove_thread(id);
+                } else if (strcmp(kind, "project.updated") == 0) {
+                    jsmntok_t *pr = obj_get(json, t, count, i, "project");
+                    if (pr && pr->type == JSMN_OBJECT)
+                        shell_upsert_project(json, t, count, (int)(pr - t));
+                } else if (strcmp(kind, "project.removed") == 0) {
+                    char id[128] = "";
+                    tok_str(json, obj_get(json, t, count, i, "projectId"), id,
+                            sizeof(id));
+                    shell_remove_project(id);
+                } else if (strcmp(kind, "snapshot-required") == 0) {
+                    shell_reload = 1;
+                }
+            }
+        }
+    } else if (tag[0] && strcmp(tag, "Exit") != 0 && strcmp(tag, "Pong") != 0) {
+        shell_reload = 1;
+    }
+    free(t);
+}
+
+/* UI thread: publish the worker's changes into the visible list. */
+static void shell_shadow_take(void)
+{
+    int dirty = 0;
+    pthread_mutex_lock(&shell_lock);
+    if (shell_dirty) {
+        int count = shell_thread_count < MAX_THREADS ? shell_thread_count
+                                                     : MAX_THREADS;
+        memcpy(threads, shell_threads, sizeof(thread_row) * (size_t)count);
+        thread_count = count;
+        int pc = shell_project_count < MAX_PROJECTS ? shell_project_count : MAX_PROJECTS;
+        memcpy(projects, shell_projects, sizeof(projects[0]) * (size_t)pc);
+        project_count = pc;
+        shell_dirty = 0;
+        dirty = 1;
+    }
+    pthread_mutex_unlock(&shell_lock);
+    if (!dirty)
+        return;
+    /* The server is the source for archived state; drop stale local rows. */
+    for (int i = 0; i < local_archived_count;) {
+        int found = 0;
+        for (int j = 0; j < thread_count; j++)
+            if (strcmp(threads[j].id, local_archived[i].id) == 0) {
+                found = 1;
+                break;
+            }
+        if (found) {
+            local_archived[i] = local_archived[local_archived_count - 1];
+            local_archived_count--;
+        } else {
+            i++;
+        }
+    }
+    for (int i = 0; i < local_archived_count && thread_count < MAX_THREADS; i++) {
+        int dup = 0;
+        for (int j = 0; j < thread_count; j++)
+            if (strcmp(threads[j].id, local_archived[i].id) == 0) {
+                dup = 1;
+                break;
+            }
+        if (!dup)
+            threads[thread_count++] = local_archived[i];
+    }
+    app.threads_loaded = 1;
+    if (app.status == ST_CONNECTED || app.status == ST_ACTIONS)
+        redraw();
+}
+
+static void *shell_stream_thread(void *arg)
+{
+    int gen = *(int *)arg;
+    free(arg);
+    char *out = (char *)malloc(65536);
+    if (!out) {
+        if (gen == shell_gen)
+            shell_running = 0;
+        return NULL;
+    }
+
+    while (gen == shell_gen) {
+        char ticket[1200] = "";
+        char url[520];
+        snprintf(url, sizeof(url), "%s/api/auth/websocket-ticket/rpc", app.base);
+        int code = http_post_api(url, "", out, 65536);
+        if (code == 200) {
+            jsmntok_t tokens[512];
+            int count = json_parse(out, tokens);
+            if (count > 0)
+                json_string(out, tokens, count, "ticket", ticket, sizeof(ticket));
+        }
+        if (!ticket[0] || gen != shell_gen) {
+            sleep(3);
+            continue;
+        }
+
+        char host[520];
+        const char *p = app.base;
+        if (strncmp(p, "https://", 8) == 0)
+            p += 8;
+        else if (strncmp(p, "http://", 7) == 0)
+            p += 7;
+        snprintf(host, sizeof(host), "%s", p);
+        for (char *q = host; *q; q++)
+            if (*q == '/') {
+                *q = 0;
+                break;
+            }
+        char enc_ticket[3600];
+        if (!url_encode(ticket, enc_ticket, sizeof(enc_ticket)))
+            break;
+        char path[4600];
+        snprintf(path, sizeof(path),
+                 "/ws?orchestrationProtocol=2&frameParts=1&wsTicket=%s",
+                 enc_ticket);
+
+        CURL *curl = curl_easy_init();
+        if (!curl)
+            break;
+        char err[180];
+        char pre[8192];
+        size_t prelen = 0;
+        if (!ws_open(curl, host, path, err, sizeof(err), pre, sizeof(pre), &prelen)) {
+            curl_easy_cleanup(curl);
+            sleep(3);
+            continue;
+        }
+        ws_pre_buf source = {pre, prelen, 0};
+        char request[320];
+        snprintf(request, sizeof(request),
+                 "{\"_tag\":\"Request\",\"id\":\"1\","
+                 "\"tag\":\"orchestration.subscribeShell\","
+                 "\"payload\":{\"omitIdleSubagents\":true,"
+                 "\"omitOlderSettled\":true},\"headers\":[]}");
+        if (!ws_send_frame(curl, 1, request, strlen(request))) {
+            curl_easy_cleanup(curl);
+            sleep(3);
+            continue;
+        }
+
+        int closed = 0;
+        char *part = NULL;
+        size_t part_len = 0, part_cap = 0;
+        while (gen == shell_gen && !closed) {
+            size_t mlen = 0;
+            char *msg = ws_read_message(curl, &source, &shell_gen, gen, &mlen,
+                                        &closed);
+            if (!msg)
+                break;
+            int is_part = mlen > 0 && (unsigned char)msg[0] == 0x1e;
+            const char *body = is_part ? msg + 1 : msg;
+            size_t body_len = is_part ? mlen - 1 : mlen;
+            if (!frame_append(&part, &part_len, &part_cap, body, body_len)) {
+                free(msg);
+                shell_reload = 1;
+                break;
+            }
+            free(msg);
+            if (!is_part) {
+                char *whole = part ? part : strdup("");
+                part = NULL;
+                part_len = part_cap = 0;
+                if (whole) {
+                    pthread_mutex_lock(&shell_lock);
+                    shell_apply_json(whole);
+                    pthread_mutex_unlock(&shell_lock);
+                    free(whole);
+                }
+            }
+        }
+        free(part);
+        ws_send_frame(curl, 8, "", 0);
+        curl_easy_cleanup(curl);
+        if (gen != shell_gen)
+            break;
+        sleep(3);
+    }
+
+    free(out);
+    if (gen == shell_gen)
+        shell_running = 0;
+    return NULL;
+}
+
+static void ensure_shell_stream(void)
+{
+    int want = app.threads_loaded &&
+               (app.status == ST_CONNECTED || app.status == ST_ACTIONS ||
+                app.status == ST_PROJECTS || app.status == ST_REFRESH);
+    if (want && !shell_running) {
+        shell_running = 1;
+        shell_gen++;
+        int *arg = (int *)malloc(sizeof(int));
+        if (!arg) {
+            shell_running = 0;
+            return;
+        }
+        *arg = shell_gen;
+        pthread_t th;
+        if (pthread_create(&th, NULL, shell_stream_thread, arg) == 0)
+            pthread_detach(th);
+        else {
+            free(arg);
+            shell_running = 0;
+        }
+    } else if (!want && shell_running) {
+        shell_gen++;
+        shell_running = 0;
+    }
+    if (shell_reload && app.status == ST_CONNECTED) {
+        shell_reload = 0;
+        fetch_threads();
+    }
+}
+
 static void close_thread(void)
 {
     thread_depth = 0;
     watch_gen++;
     stream_gen++;
+    thread_frames_clear();
     chat_clear();
     chat_error[0] = 0;
     chat_status[0] = 0;
@@ -5110,6 +6170,7 @@ static void draw_thread(void)
                       font_small, COL_2);
     } else {
         int y = CHAT_VIEW_TOP + 10 - chat_scroll;
+        SetClip(0, CHAT_VIEW_TOP, w, CHAT_VIEW_H);
         load_more_visible = chat_visible_start > 0;
         if (load_more_visible) {
             load_more_y = y;
@@ -5120,7 +6181,6 @@ static void draw_thread(void)
                          ALIGN_LEFT | VALIGN_TOP);
             y += 36;
         }
-        SetClip(0, CHAT_VIEW_TOP, w, CHAT_VIEW_H);
         for (int i = chat_visible_start; i < chat_count; i++) {
             if (chat_items[i].skip)
                 continue;

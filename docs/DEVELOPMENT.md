@@ -139,31 +139,47 @@ only when expanded. The transcript opens on the last five non-work messages.
 
 ### Live updates use WebSocket
 
-The app subscribes to `orchestration.subscribeThread` while a thread is open.
 The device libcurl has no `ws` protocol, so `ws_open()` performs the upgrade
 by hand. A worker thread gets a ticket, opens the socket and sends the
-subscription request.
+subscription request. The 101 answer can carry the first frame, so `ws_open()`
+gives the bytes after the header back to the caller.
 
-A server frame is a signal. `stream_event` tells the main loop to fetch the
-transcript over HTTPS. The app discards the frame payload, so a large snapshot
-does not need a large buffer. The request uses `frameParts=1`; the server then
-splits a frame into parts of 48 KB. The main loop fetches at most once every
-1500 ms.
+The list and the open thread use one socket each.
 
-The worker reconnects after 3 seconds if the socket closes. `stream_gen` stops
-the old worker when the user closes the thread or opens another one.
+- The list uses `orchestration.subscribeShell`. It runs while the list, the
+  action sheet or the project picker is on the screen. The worker holds a
+  private copy of the threads and the projects. The main loop copies it to the
+  screen list. A `thread.updated` item moves a thread between Working, Done,
+  Snoozed, Settled and Archived. A new thread is added. A removed thread is
+  dropped.
+- The open thread uses `orchestration.subscribeThread`. The first frame is a
+  bounded snapshot. The app merges the snapshot rows by item id, so the older
+  rows from the first load stay. A `turn-item.updated` or `message.updated`
+  event replaces one row. A new row is placed by `ordinal`. The last-five
+  window, the scroll position and the Load older row are kept.
+
+Both sockets use `frameParts=1`, so the server splits a large frame into parts
+of 48 KB. The worker joins the parts. The worker does not parse on the main
+thread. It queues each complete frame and the main loop applies it.
+
+An unknown event, a bad frame or a failed parse sets a flag. The main loop then
+reads the transcript over HTTPS once. The read is rate limited to one in 1500
+ms. A failed silent read keeps the rows on the screen.
+
+The worker reconnects after 3 seconds if the socket closes. It asks for a fresh
+snapshot, because it does not keep a resume cursor. `stream_gen` and
+`shell_gen` stop the old worker when the user opens another thread or leaves
+the list.
 
 The fallback poll is still there. `thread_refresh_tick()` downloads the
 transcript every `refresh_ms` while the thread is working. The setting is in
 **Settings → Fallback refresh**. It defaults to 5000 ms and accepts 100 to
 600000 ms. It is saved in `config.json` as `refresh_ms`.
 
-The test set the fallback to 60000 ms and opened a thread. New messages and
-the command state appeared within 25 seconds. The fallback poll was not due.
-
-A second test turned the reader network off, wrote a message, and turned the
-network on. The message appeared within 15 seconds after the network returned.
-The fallback poll was still not due.
+The test set the fallback to 60000 ms. The shell subscription moved a settled
+thread out of Done within one screen poll. The open thread added rows while a
+second agent worked. The app log showed the row count grow from 75 to 76 to 77
+with no HTTP read. The first fallback was not due.
 
 ### Inline images
 
