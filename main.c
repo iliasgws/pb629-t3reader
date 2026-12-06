@@ -71,6 +71,7 @@ typedef enum {
     ST_SIGNED_IN,
     ST_RELAY,
     ST_SETTINGS,
+    ST_FONTSIZE,
     ST_PROJECTS,
     ST_THREAD,
     ST_ACTIONS,
@@ -94,6 +95,7 @@ typedef struct {
     int expires_in;
     int threads_loaded;
     int refresh_ms;
+    int font_size; /* 0 Small, 1 Normal, 2 Large */
     status_t status;
     char message[768];
 } app_t;
@@ -103,6 +105,15 @@ static ifont *font_title;
 static ifont *font_body;
 static ifont *font_small;
 static ifont *font_status;
+/* Reading fonts. The font-size setting changes these, not the app chrome. */
+static ifont *font_trans;
+static ifont *font_trans_bold;
+static ifont *font_trans_italic;
+static ifont *font_trans_small;
+static ifont *font_mono;
+static ifont *font_md_h1;
+static ifont *font_md_h2;
+static ifont *font_md_h3;
 static ibitmap *icon;
 static int boot_checked;
 
@@ -195,6 +206,36 @@ typedef enum {
     CK_QUESTION
 } chat_kind;
 
+/*
+ * A small Markdown model. A message becomes a list of blocks. Each block is
+ * either a list of inline words or a fenced code body. The same layout code
+ * measures and draws it, so a height always matches its drawing.
+ */
+typedef enum {
+    MD_PARA, MD_H1, MD_H2, MD_H3, MD_BULLET, MD_NUMBER, MD_QUOTE, MD_CODE, MD_BLANK
+} md_kind;
+
+typedef enum { MR_NORMAL, MR_BOLD, MR_ITALIC, MR_CODE } md_style;
+
+typedef struct {
+    char *text;
+    md_style style;
+    int space;
+} md_run;
+
+typedef struct {
+    md_kind kind;
+    int number;
+    md_run *runs;
+    int run_count;
+    char *code;
+} md_block;
+
+typedef struct {
+    md_block *blocks;
+    int count;
+} md_doc;
+
 typedef struct {
     chat_kind kind;
     char *text;
@@ -219,6 +260,7 @@ typedef struct {
     char child_thread[120];
     char subagent_title[120];
     ibitmap *thumb;
+    md_doc *md;
     int subagent_working;
     int can_retry;
     int failed;
@@ -371,6 +413,7 @@ static void set_error(const char *text, int code);
 static void draw_button(int x, int y, int w, int h, const char *label);
 static void fetch_archived(void);
 static void load_thumbnails(void);
+static void chat_recalc(void);
 static void thread_refresh_tick(void);
 static void fetch_threads(void);
 static void fetch_transcript(const char *thread_id);
@@ -951,6 +994,7 @@ static void config_defaults(void)
 {
     memset(&app, 0, sizeof(app));
     app.refresh_ms = 5000;
+    app.font_size = 1;
     app.status = ST_UNPAIRED;
     copy_text(app.message, sizeof(app.message),
               "No server yet. Start T3 Code on your computer, run `t3 pair`, then copy the link here.");
@@ -985,6 +1029,9 @@ static void config_load(void)
     app.refresh_ms = json_int(js, tokens, count, "refresh_ms", 5000);
     if (app.refresh_ms < 100 || app.refresh_ms > 600000)
         app.refresh_ms = 5000;
+    app.font_size = json_int(js, tokens, count, "font_size", 1);
+    if (app.font_size < 0 || app.font_size > 2)
+        app.font_size = 1;
     if (app.base[0] && app.token[0]) {
         app.status = ST_READY;
         copy_text(app.message, sizeof(app.message),
@@ -1043,12 +1090,72 @@ static void config_save(void)
             "  \"version\": \"%s\",\n"
             "  \"environment_id\": \"%s\",\n"
             "  \"expires_in\": %d,\n"
-            "  \"refresh_ms\": %d\n"
+            "  \"refresh_ms\": %d,\n"
+            "  \"font_size\": %d\n"
             "}\n",
             base, cred, token, clerk, gname, gvalue, label, version, env,
-            app.expires_in, app.refresh_ms);
+            app.expires_in, app.refresh_ms, app.font_size);
     fclose(f);
     rename(tmp, CONFIG);
+}
+
+static void reader_fonts_close(void)
+{
+#define CLOSE_READER_FONT(f)                                                       \
+    do {                                                                           \
+        if ((f) && (f) != font_body && (f) != font_small && (f) != font_title &&   \
+            (f) != font_status)                                                    \
+            CloseFont(f);                                                          \
+        (f) = NULL;                                                                \
+    } while (0)
+    CLOSE_READER_FONT(font_trans);
+    CLOSE_READER_FONT(font_trans_bold);
+    CLOSE_READER_FONT(font_trans_italic);
+    CLOSE_READER_FONT(font_trans_small);
+    CLOSE_READER_FONT(font_mono);
+    CLOSE_READER_FONT(font_md_h1);
+    CLOSE_READER_FONT(font_md_h2);
+    CLOSE_READER_FONT(font_md_h3);
+#undef CLOSE_READER_FONT
+}
+
+static void reader_fonts_open(void)
+{
+    static const int body_sizes[3] = {18, 22, 27};
+    static const int small_sizes[3] = {15, 17, 21};
+    static const int mono_sizes[3] = {16, 20, 24};
+    int idx = app.font_size;
+    if (idx < 0 || idx > 2)
+        idx = 1;
+    reader_fonts_close();
+    font_trans = OpenFont(DEFAULTFONT, body_sizes[idx], 1);
+    if (!font_trans)
+        font_trans = font_body;
+    font_trans_bold = OpenFont(DEFAULTFONTB, body_sizes[idx], 1);
+    font_trans_italic = OpenFont(DEFAULTFONTI, body_sizes[idx], 1);
+    font_trans_small = OpenFont(DEFAULTFONT, small_sizes[idx], 1);
+    if (!font_trans_small)
+        font_trans_small = font_small;
+    font_mono = OpenFont(DEFAULTFONTM, mono_sizes[idx], 1);
+    font_md_h1 = OpenFont(DEFAULTFONTB, body_sizes[idx] + 4, 1);
+    font_md_h2 = OpenFont(DEFAULTFONTB, body_sizes[idx] + 1, 1);
+    font_md_h3 = OpenFont(DEFAULTFONTB, small_sizes[idx] + 1, 1);
+}
+
+static void set_font_size(int size)
+{
+    if (size < 0)
+        size = 0;
+    if (size > 2)
+        size = 2;
+    if (size == app.font_size)
+        return;
+    app.font_size = size;
+    reader_fonts_open();
+    config_save();
+    if (app.status == ST_THREAD && chat_count > 0)
+        chat_recalc();
+    redraw();
 }
 
 /* ------------------------------------------------------------------ */
@@ -1866,13 +1973,38 @@ static void clean_markdown(char *s)
     char *w = s;
     int line_start = 1;
     while (*r) {
-        if (line_start && *r == '#') {
-            while (*r == '#')
-                r++;
-            if (*r == ' ')
-                r++;
+        if (line_start) {
+            char *q = r;
+            while (*q == ' ' || *q == '\t')
+                q++;
+            /* Fence lines carry no text; the code body stays. */
+            if (q[0] == '`' && q[1] == '`' && q[2] == '`') {
+                while (*r && *r != '\n')
+                    r++;
+                if (*r == '\n')
+                    *w++ = *r++;
+                line_start = 1;
+                continue;
+            }
+            if (*q == '#') {
+                int n = 0;
+                while (q[n] == '#')
+                    n++;
+                if (n <= 6 && (q[n] == ' ' || q[n] == '\t' || q[n] == 0)) {
+                    r = q + n;
+                    while (*r == ' ' || *r == '\t')
+                        r++;
+                    line_start = 0;
+                    continue;
+                }
+            }
+            while (*q == '>') {
+                q++;
+                if (*q == ' ')
+                    q++;
+            }
+            r = q;
             line_start = 0;
-            continue;
         }
         if (r[0] == '*' && r[1] == '*') {
             r += 2;
@@ -1885,6 +2017,18 @@ static void clean_markdown(char *s)
         if (*r == '`') {
             r++;
             continue;
+        }
+        if (*r == '[') {
+            char *close = strchr(r + 1, ']');
+            if (close && close[1] == '(') {
+                char *end = strchr(close + 2, ')');
+                if (end) {
+                    for (char *x = r + 1; x < close; x++)
+                        *w++ = *x;
+                    r = end + 1;
+                    continue;
+                }
+            }
         }
         *w++ = *r;
         if (*r == '\n')
@@ -1917,11 +2061,591 @@ static void strip_image_markdown(char *s)
     *w = 0;
 }
 
+/* ------------------------------------------------------------------ */
+/* Markdown reading                                                   */
+/* ------------------------------------------------------------------ */
+
+static void fit_text(const char *src, int max_w, char *out, size_t size);
+static void draw_round_rect(int x, int y, int w, int h, int r);
+
+static ifont *reader_body(void)
+{
+    return font_trans ? font_trans : font_body;
+}
+
+static ifont *reader_small(void)
+{
+    return font_trans_small ? font_trans_small : font_small;
+}
+
+static ifont *reader_bold(void)
+{
+    return font_trans_bold ? font_trans_bold : reader_body();
+}
+
+static ifont *reader_italic(void)
+{
+    return font_trans_italic ? font_trans_italic : reader_bold();
+}
+
+static ifont *reader_mono(void)
+{
+    return font_mono ? font_mono : reader_body();
+}
+
+static int md_line_h(ifont *f)
+{
+    int h = f ? f->height : 24;
+    if (h < 10)
+        h = 24;
+    return h + 6;
+}
+
+static ifont *md_font(const md_block *b, md_style style)
+{
+    if (b && b->kind == MD_H1)
+        return font_md_h1 ? font_md_h1 : reader_bold();
+    if (b && b->kind == MD_H2)
+        return font_md_h2 ? font_md_h2 : reader_bold();
+    if (b && b->kind == MD_H3)
+        return font_md_h3 ? font_md_h3 : reader_bold();
+    if (style == MR_BOLD)
+        return reader_bold();
+    if (style == MR_ITALIC)
+        return reader_italic();
+    if (style == MR_CODE)
+        return reader_mono();
+    return reader_body();
+}
+
+static int md_text_w(ifont *f, const char *s)
+{
+    if (!f)
+        f = reader_body();
+    SetFont(f, COL_FG);
+    return StringWidth(s);
+}
+
+static void md_free(md_doc *doc)
+{
+    if (!doc)
+        return;
+    for (int i = 0; i < doc->count; i++) {
+        md_block *b = &doc->blocks[i];
+        for (int j = 0; j < b->run_count; j++)
+            free(b->runs[j].text);
+        free(b->runs);
+        free(b->code);
+    }
+    free(doc->blocks);
+    free(doc);
+}
+
+static md_block *md_add_block(md_doc *doc, md_kind kind)
+{
+    md_block *b = (md_block *)realloc(doc->blocks,
+                                      sizeof(md_block) * (size_t)(doc->count + 1));
+    if (!b)
+        return NULL;
+    doc->blocks = b;
+    b = &doc->blocks[doc->count++];
+    memset(b, 0, sizeof(*b));
+    b->kind = kind;
+    return b;
+}
+
+static void md_add_run(md_block *b, const char *text, int len, md_style style, int space)
+{
+    if (!b || len <= 0)
+        return;
+    md_run *r = (md_run *)realloc(b->runs, sizeof(md_run) * (size_t)(b->run_count + 1));
+    if (!r)
+        return;
+    b->runs = r;
+    char *copy = (char *)malloc((size_t)len + 1);
+    if (!copy)
+        return;
+    memcpy(copy, text, (size_t)len);
+    copy[len] = 0;
+    r = &b->runs[b->run_count++];
+    r->text = copy;
+    r->style = style;
+    r->space = space;
+}
+
+/* Keep a full stop with the word or link before it. */
+static void md_append_punct(md_block *b, char c)
+{
+    if (b->run_count <= 0)
+        return;
+    md_run *r = &b->runs[b->run_count - 1];
+    size_t n = strlen(r->text);
+    char *p = (char *)realloc(r->text, n + 2);
+    if (!p)
+        return;
+    p[n] = c;
+    p[n + 1] = 0;
+    r->text = p;
+}
+
+static void md_inline_parse(const char *s, int len, md_block *b)
+{
+    if (!b || len <= 0)
+        return;
+    char *word = (char *)malloc((size_t)len + 1);
+    if (!word)
+        return;
+    int wn = 0;
+    int space_next = 0;
+    md_style style = MR_NORMAL;
+    int i = 0;
+    while (i < len) {
+        char c = s[i];
+        if (c == '\\' && i + 1 < len) {
+            word[wn++] = s[i + 1];
+            i += 2;
+            continue;
+        }
+        if (c == '`') {
+            if (wn) {
+                md_add_run(b, word, wn, style, space_next);
+                wn = 0;
+                space_next = 0;
+            }
+            style = style == MR_CODE ? MR_NORMAL : MR_CODE;
+            i++;
+            continue;
+        }
+        if ((c == '*' && i + 1 < len && s[i + 1] == '*') ||
+            (c == '_' && i + 1 < len && s[i + 1] == '_')) {
+            if (wn) {
+                md_add_run(b, word, wn, style, space_next);
+                wn = 0;
+                space_next = 0;
+            }
+            style = style == MR_BOLD ? MR_NORMAL : MR_BOLD;
+            i += 2;
+            continue;
+        }
+        if (c == '!' && i + 1 < len && s[i + 1] == '[') {
+            int j = i + 2;
+            while (j < len && s[j] != ']')
+                j++;
+            if (j < len && j + 1 < len && s[j + 1] == '(') {
+                int k = j + 2;
+                while (k < len && s[k] != ')')
+                    k++;
+                if (k < len) {
+                    i = k + 1;
+                    continue;
+                }
+            }
+        }
+        if (c == '[') {
+            int j = i + 1;
+            while (j < len && s[j] != ']')
+                j++;
+            if (j < len && j + 1 < len && s[j + 1] == '(') {
+                int k = j + 2;
+                while (k < len && s[k] != ')')
+                    k++;
+                if (k < len) {
+                    if (wn) {
+                        md_add_run(b, word, wn, style, space_next);
+                        wn = 0;
+                    }
+                    int before = b->run_count;
+                    md_inline_parse(s + i + 1, j - i - 1, b);
+                    if (b->run_count > before && space_next)
+                        b->runs[before].space = 1;
+                    space_next = 0;
+                    i = k + 1;
+                    continue;
+                }
+            }
+        }
+        if (c == ' ' || c == '\t') {
+            if (wn) {
+                md_add_run(b, word, wn, style, space_next);
+                wn = 0;
+                space_next = 0;
+            }
+            if (b->run_count > 0)
+                space_next = 1;
+            i++;
+            continue;
+        }
+        if (c == '*' || c == '_') {
+            int prev_ok = i == 0 || s[i - 1] == ' ' || s[i - 1] == '\t' ||
+                          s[i - 1] == '(' || s[i - 1] == '"';
+            int next_ok = i + 1 < len && s[i + 1] != ' ' && s[i + 1] != '\t';
+            if (prev_ok && next_ok) {
+                if (wn) {
+                    md_add_run(b, word, wn, style, space_next);
+                    wn = 0;
+                }
+                style = style == MR_ITALIC ? MR_NORMAL : MR_ITALIC;
+                i++;
+                continue;
+            }
+        }
+        if (wn == 0 && !space_next && b->run_count > 0 &&
+            strchr(".,;:!?)", c)) {
+            md_append_punct(b, c);
+            i++;
+            continue;
+        }
+        word[wn++] = c;
+        i++;
+    }
+    if (wn)
+        md_add_run(b, word, wn, style, space_next);
+    free(word);
+}
+
+static md_doc *md_parse(const char *src)
+{
+    md_doc *doc = (md_doc *)calloc(1, sizeof(md_doc));
+    if (!doc)
+        return NULL;
+    if (!src || !src[0])
+        return doc;
+    const char *endall = src + strlen(src);
+    const char *p = src;
+    while (p < endall) {
+        const char *e = strchr(p, '\n');
+        if (!e)
+            e = endall;
+        int len = (int)(e - p);
+        while (len > 0 && p[len - 1] == '\r')
+            len--;
+        const char *next = e < endall ? e + 1 : endall;
+
+        int i = 0;
+        while (i < len && (p[i] == ' ' || p[i] == '\t'))
+            i++;
+        if (len - i >= 3 && (p[i] == '`' || p[i] == '~')) {
+            char fence = p[i];
+            int fl = 3;
+            while (i + fl < len && p[i + fl] == fence)
+                fl++;
+            {
+                char *code = (char *)malloc((size_t)(endall - p) + 2);
+                int cn = 0;
+                if (!code) {
+                    p = next;
+                    continue;
+                }
+                p = next;
+                while (p < endall) {
+                    const char *ce = strchr(p, '\n');
+                    if (!ce)
+                        ce = endall;
+                    int clen = (int)(ce - p);
+                    while (clen > 0 && p[clen - 1] == '\r')
+                        clen--;
+                    int j = 0;
+                    while (j < clen && (p[j] == ' ' || p[j] == '\t'))
+                        j++;
+                    int k = j;
+                    while (k < clen && p[k] == fence)
+                        k++;
+                    int t = k;
+                    while (t < clen && (p[t] == ' ' || p[t] == '\t'))
+                        t++;
+                    if (k - j >= 3 && t == clen) {
+                        p = ce < endall ? ce + 1 : endall;
+                        break;
+                    }
+                    if (clen > 0) {
+                        memcpy(code + cn, p, (size_t)clen);
+                        cn += clen;
+                    }
+                    if (ce < endall)
+                        code[cn++] = '\n';
+                    p = ce < endall ? ce + 1 : endall;
+                }
+                while (cn > 0 && code[cn - 1] == '\n')
+                    cn--;
+                code[cn] = 0;
+                md_block *b = md_add_block(doc, MD_CODE);
+                if (b)
+                    b->code = code;
+                else
+                    free(code);
+                continue;
+            }
+        }
+
+        if (i >= len) {
+            md_add_block(doc, MD_BLANK);
+            p = next;
+            continue;
+        }
+
+        md_kind kind = MD_PARA;
+        int number = 0;
+        int content = i;
+        if (p[i] == '#') {
+            int n = 0;
+            while (i + n < len && p[i + n] == '#')
+                n++;
+            if (n <= 6 && (i + n >= len || p[i + n] == ' ' || p[i + n] == '\t')) {
+                kind = n == 1 ? MD_H1 : n == 2 ? MD_H2 : MD_H3;
+                content = i + n;
+                while (content < len && (p[content] == ' ' || p[content] == '\t'))
+                    content++;
+            }
+        }
+        if (kind == MD_PARA) {
+            int q = i;
+            int quoted = 0;
+            while (q < len && p[q] == '>') {
+                quoted = 1;
+                q++;
+                if (q < len && p[q] == ' ')
+                    q++;
+            }
+            if (quoted) {
+                kind = MD_QUOTE;
+                content = q;
+            }
+        }
+        if (kind == MD_PARA) {
+            if ((p[i] == '-' || p[i] == '*' || p[i] == '+') &&
+                i + 1 < len && (p[i + 1] == ' ' || p[i + 1] == '\t')) {
+                kind = MD_BULLET;
+                content = i + 1;
+            } else if (isdigit((unsigned char)p[i])) {
+                int q = i;
+                int num = 0;
+                while (q < len && isdigit((unsigned char)p[q]) && q - i < 4) {
+                    num = num * 10 + (p[q] - '0');
+                    q++;
+                }
+                if (q < len && (p[q] == '.' || p[q] == ')') && q + 1 < len &&
+                    (p[q + 1] == ' ' || p[q + 1] == '\t')) {
+                    kind = MD_NUMBER;
+                    number = num;
+                    content = q + 2;
+                }
+            }
+        }
+        while (content < len && (p[content] == ' ' || p[content] == '\t'))
+            content++;
+        md_block *b = md_add_block(doc, kind);
+        if (b) {
+            b->number = number;
+            md_inline_parse(p + content, len - content, b);
+            if (b->run_count == 0)
+                b->kind = MD_BLANK;
+        }
+        p = next;
+    }
+    return doc;
+}
+
+/* ---------------- Code block wrapping ---------------- */
+
+static int md_code_wrap_one(const char *line, int len, ifont *f, int width, int cont,
+                            int draw, int x, int y, int lh)
+{
+    int off = 0;
+    int lines = 0;
+    int first = 1;
+    char tmp[1024];
+    do {
+        int avail = width - (first ? 0 : cont);
+        if (avail < 20)
+            avail = 20;
+        int n = 0;
+        while (off + n < len) {
+            int step = utf8_step(line + off + n);
+            if (step < 1)
+                step = 1;
+            if (n + step >= (int)sizeof(tmp))
+                break;
+            memcpy(tmp + n, line + off + n, (size_t)step);
+            tmp[n + step] = 0;
+            SetFont(f, COL_FG);
+            int w = StringWidth(tmp);
+            if (n > 0 && w > avail) {
+                tmp[n] = 0;
+                break;
+            }
+            n += step;
+        }
+        if (n == 0 && len > 0)
+            n = 1;
+        tmp[n] = 0;
+        if (draw) {
+            SetFont(f, COL_FG);
+            DrawString(x + (first ? 0 : cont), y, tmp);
+        }
+        off += n;
+        first = 0;
+        lines++;
+        y += lh;
+    } while (off < len || (len == 0 && lines == 0));
+    return lines;
+}
+
+static int md_code_lines(const char *code, ifont *f, int width, int lh)
+{
+    int lines = 0;
+    const char *p = code && code[0] ? code : "";
+    for (;;) {
+        const char *e = strchr(p, '\n');
+        if (!e)
+            e = p + strlen(p);
+        lines += md_code_wrap_one(p, (int)(e - p), f, width, 14, 0, 0, 0, lh);
+        if (!*e)
+            break;
+        p = e + 1;
+    }
+    return lines < 1 ? 1 : lines;
+}
+
+static int md_draw_code(md_block *b, int x, int y, int width)
+{
+    ifont *f = reader_mono();
+    int lh = (f ? f->height : 20) + 4;
+    if (lh < 12)
+        lh = 20;
+    int pad = 10;
+    int textw = width - pad * 2;
+    if (textw < 40)
+        textw = 40;
+    int lines = md_code_lines(b->code, f, textw, lh);
+    int box_h = 12 + lines * lh;
+    int by = y + 8;
+    draw_round_rect(x, by, width, box_h, 6);
+    int cy = by + 6;
+    const char *p = b->code && b->code[0] ? b->code : "";
+    for (;;) {
+        const char *e = strchr(p, '\n');
+        if (!e)
+            e = p + strlen(p);
+        int n = md_code_wrap_one(p, (int)(e - p), f, textw, 14, 1, x + pad, cy, lh);
+        cy += n * lh;
+        if (!*e)
+            break;
+        p = e + 1;
+    }
+    return by + box_h + 8 - y;
+}
+
+/* ---------------- Markdown layout and drawing ---------------- */
+
+static int md_render(md_doc *doc, int x, int y0, int width, int draw)
+{
+    if (!doc || doc->count == 0)
+        return 0;
+    if (width < 80)
+        width = 80;
+    int y = y0;
+    int base_lh = md_line_h(reader_body());
+    for (int bi = 0; bi < doc->count; bi++) {
+        md_block *b = &doc->blocks[bi];
+        if (b->kind == MD_BLANK) {
+            y += base_lh / 2;
+            continue;
+        }
+        if (b->kind == MD_CODE) {
+            y += md_draw_code(b, x, y, width);
+            continue;
+        }
+        int top = 0, bottom = 2;
+        if (b->kind == MD_H1 || b->kind == MD_H2 || b->kind == MD_H3) {
+            top = 8;
+            bottom = 4;
+        } else if (b->kind == MD_PARA) {
+            bottom = 4;
+        } else if (b->kind == MD_BULLET || b->kind == MD_NUMBER) {
+            bottom = 2;
+        }
+        y += top;
+        int indent = 0;
+        int marker = 0;
+        if (b->kind == MD_BULLET || b->kind == MD_NUMBER) {
+            indent = 28;
+            marker = 1;
+        } else if (b->kind == MD_QUOTE) {
+            indent = 18;
+        }
+        int avail = width - indent;
+        if (avail < 40)
+            avail = 40;
+        int lh = md_line_h(md_font(b, MR_NORMAL));
+        int first = 1;
+        int i = 0;
+        while (i < b->run_count) {
+            int start = i;
+            int used = 0;
+            int end = i;
+            while (end < b->run_count) {
+                md_run *r = &b->runs[end];
+                ifont *f = md_font(b, r->style);
+                int sp = end == start ? 0 : (r->space ? md_text_w(f, " ") : 0);
+                int ww = md_text_w(f, r->text);
+                if (end > start && used + sp + ww > avail)
+                    break;
+                used += sp + ww;
+                end++;
+                if (end == start + 1 && ww > avail)
+                    break;
+            }
+            if (end == start)
+                end = start + 1;
+            if (draw) {
+                int color = b->kind == MD_QUOTE ? COL_2 : COL_FG;
+                if (marker && first) {
+                    if (b->kind == MD_BULLET) {
+                        FillArea(x + 4, y + lh / 2 - 3, 6, 6, COL_FG);
+                    } else {
+                        char mk[12];
+                        snprintf(mk, sizeof(mk), "%d.", b->number);
+                        SetFont(reader_body(), COL_2);
+                        DrawString(x, y, mk);
+                    }
+                }
+                if (b->kind == MD_QUOTE)
+                    DrawLine(x + 4, y, x + 4, y + lh - 1, COL_LINE);
+                int xx = x + indent;
+                for (int k = start; k < end; k++) {
+                    md_run *r = &b->runs[k];
+                    ifont *f = md_font(b, r->style);
+                    if (k > start && r->space)
+                        xx += md_text_w(f, " ");
+                    SetFont(f, color);
+                    int ww = StringWidth(r->text);
+                    if (ww > avail) {
+                        char clip[512];
+                        fit_text(r->text, avail, clip, sizeof(clip));
+                        DrawString(xx, y, clip);
+                        xx = x + width;
+                    } else {
+                        DrawString(xx, y, r->text);
+                        xx += ww;
+                    }
+                }
+            }
+            y += lh;
+            first = 0;
+            i = end;
+        }
+        y += bottom;
+    }
+    return y - y0;
+}
+
 static void chat_clear(void)
 {
     for (int i = 0; i < chat_count; i++) {
         free(chat_items[i].text);
         free(chat_items[i].detail);
+        md_free(chat_items[i].md);
+        chat_items[i].md = NULL;
     }
     chat_count = 0;
     chat_total_h = 0;
@@ -1948,41 +2672,48 @@ static void chat_measure_item(chat_item *item)
 {
     int extra = item->detail && item->detail[0] ? 28 : 0;
     int thumb_h = item->thumb ? item->thumb->height + 10 : 0;
+    ifont *body = reader_body();
+    ifont *small = reader_small();
+    int body_lh = md_line_h(body);
+    int small_lh = md_line_h(small);
     if (item->kind == CK_USER) {
-        int h = text_height(item->text, font_body, 566, 30);
+        int h = item->md ? md_render(item->md, 0, 0, 598, 0)
+                         : text_height(item->text, body, 598, body_lh);
         item->height = 10 + 22 + 4 + h + extra + thumb_h + 12;
     } else if (item->kind == CK_ASSISTANT) {
-        int h = text_height(item->text, font_body, 660, 30);
+        int h = item->md ? md_render(item->md, 0, 0, ScreenWidth() - 64, 0)
+                         : text_height(item->text, body, ScreenWidth() - 64, body_lh);
         item->height = 24 + h + extra + thumb_h + 8;
     } else if (item->kind == CK_SUBAGENT) {
-        int h = text_height(item->text, font_body, 630, 28);
+        int h = text_height(item->text, body, 630, body_lh);
         item->height = 34 + h + (item->detail && item->detail[0] ? 24 : 0) + 12;
     } else if (item->kind == CK_PLAN) {
-        int h = text_height(item->text, font_body, 650, 30);
+        int h = item->md ? md_render(item->md, 0, 0, 630, 0)
+                         : text_height(item->text, body, 630, body_lh);
         item->height = 34 + h + 10;
     } else if (item->kind == CK_APPROVAL) {
-        int h = text_height(item->text, font_small, 640, 26);
+        int h = text_height(item->text, small, 640, small_lh);
         int rows = (item->option_count + 1) / 2;
         item->height = 34 + h + rows * 48 + 16;
     } else if (item->kind == CK_QUESTION) {
-        int h = text_height(item->text, font_small, 650, 26);
+        int h = text_height(item->text, small, 650, small_lh);
         item->height = 34 + h + item->option_count * 46 + 50 + 16;
     } else if (item->kind == CK_TOOL) {
         item->height = item->failed ? 54 : 34;
     } else if (item->kind == CK_FILE) {
         item->height = 34;
     } else if (item->kind == CK_ERROR) {
-        int h = text_height(item->text, font_body, 620, 28);
+        int h = text_height(item->text, body, 620, body_lh);
         item->height = 12 + 26 + h + (item->can_retry ? 48 : 0) + 12;
     } else if (item->kind == CK_REASONING) {
         if (!item->expanded) {
             item->height = 34;
         } else {
-            int h = text_height(item->text, font_small, 650, 24);
+            int h = text_height(item->text, small, 650, small_lh);
             item->height = 34 + h + 10;
         }
     } else {
-        int h = text_height(item->text, font_small, 660, 24);
+        int h = text_height(item->text, small, 660, small_lh);
         item->height = 10 + h;
     }
 }
@@ -2161,6 +2892,11 @@ static int chat_add(chat_kind kind, char *text, char *detail, char *time, int fa
     item->text = text;
     item->detail = detail;
     item->failed = failed;
+    if (kind == CK_USER || kind == CK_ASSISTANT) {
+        item->md = md_parse(text);
+        if (item->md)
+            clean_markdown(text);
+    }
     if (time)
         copy_text(item->time, sizeof(item->time), time);
     if (parse_start_iso[0])
@@ -2330,8 +3066,6 @@ static void parse_chat_item(const char *js, jsmntok_t *t, int n, int obj)
             return;
         chat_kind kind = type[0] == 'u' ? CK_USER : CK_ASSISTANT;
         strip_image_markdown(text);
-        if (kind == CK_ASSISTANT)
-            clean_markdown(text);
         char *attachments = attachment_summary(js, t, n, obj);
         int before = chat_count;
         chat_add(kind, text, attachments, time, 0);
@@ -2530,8 +3264,14 @@ static void parse_chat_item(const char *js, jsmntok_t *t, int n, int obj)
     if (strcmp(type, "proposed_plan") == 0) {
         char *text = tok_unescape(js, obj_get(js, t, n, obj, "markdown"));
         if (text) {
-            clean_markdown(text);
+            int before = chat_count;
             chat_add(CK_PLAN, text, NULL, time, 0);
+            if (chat_count > before) {
+                chat_item *it = &chat_items[before];
+                it->md = md_parse(it->text);
+                if (it->md)
+                    clean_markdown(it->text);
+            }
         }
         return;
     }
@@ -4818,10 +5558,16 @@ static void draw_chat_content(chat_item *item, int y)
         else
             copy_text(label, sizeof(label), "You");
         DrawTextRect(bx + 16, y + 10, bw - 32, 22, label, ALIGN_LEFT | VALIGN_TOP);
-        draw_wrapped(item->text, font_body, COL_FG, bx + 16, y + 36, bw - 32, 30,
-                     y + item->height - 8);
-        int th = text_height(item->text, font_body, bw - 32, 30);
-        int ay = y + 36 + th + 4;
+        int body_h;
+        if (item->md) {
+            body_h = md_render(item->md, bx + 16, y + 36, bw - 32, 1);
+        } else {
+            ifont *body = reader_body();
+            draw_wrapped(item->text, body, COL_FG, bx + 16, y + 36, bw - 32,
+                         md_line_h(body), y + item->height - 8);
+            body_h = text_height(item->text, body, bw - 32, md_line_h(body));
+        }
+        int ay = y + 36 + body_h + 4;
         if (item->thumb) {
             int tw = item->thumb->width, thh = item->thumb->height;
             draw_round_rect(bx + 16, ay, tw + 2, thh + 2, 4);
@@ -4845,10 +5591,16 @@ static void draw_chat_content(chat_item *item, int y)
         else
             copy_text(label, sizeof(label), "T3");
         DrawTextRect(32, y + 2, w - 64, 22, label, ALIGN_LEFT | VALIGN_TOP);
-        draw_wrapped(item->text, font_body, COL_FG, 32, y + 26, w - 64, 30,
-                     y + item->height);
-        int th = text_height(item->text, font_body, w - 64, 30);
-        int ay = y + 26 + th + 4;
+        int body_h;
+        if (item->md) {
+            body_h = md_render(item->md, 32, y + 26, w - 64, 1);
+        } else {
+            ifont *body = reader_body();
+            draw_wrapped(item->text, body, COL_FG, 32, y + 26, w - 64,
+                         md_line_h(body), y + item->height);
+            body_h = text_height(item->text, body, w - 64, md_line_h(body));
+        }
+        int ay = y + 26 + body_h + 4;
         if (item->thumb) {
             int tw = item->thumb->width, thh = item->thumb->height;
             draw_round_rect(32, ay, tw + 2, thh + 2, 4);
@@ -4866,16 +5618,18 @@ static void draw_chat_content(chat_item *item, int y)
     }
     if (item->kind == CK_TOOL) {
         draw_icon_soft(item->running ? IC_CIRCLE_DASHED : IC_TERMINAL, 30, y + 6, 22);
-        SetFont(font_small, item->running ? COL_FG : COL_2);
+        ifont *small = reader_small();
+        SetFont(small, item->running ? COL_FG : COL_2);
         char fit[400];
         char runlabel[440];
+        int lh = md_line_h(small);
         if (item->running)
             snprintf(runlabel, sizeof(runlabel), "%s %s",
                      item->background ? "Background:" : "Running:", item->text);
         else
             copy_text(runlabel, sizeof(runlabel), item->text);
         fit_text(runlabel, 620, fit, sizeof(fit));
-        DrawTextRect(60, y + 4, 650, 26, fit, ALIGN_LEFT | VALIGN_TOP);
+        DrawTextRect(60, y + 4, 650, lh, fit, ALIGN_LEFT | VALIGN_TOP);
         if (item->failed && item->detail) {
             SetFont(font_small, COL_2);
             fit_text(item->detail, 620, fit, sizeof(fit));
@@ -4900,10 +5654,12 @@ static void draw_chat_content(chat_item *item, int y)
         draw_icon(IC_ALERT, 40, y + 12, 26);
         SetFont(font_small, COL_2);
         DrawTextRect(76, y + 10, 620, 22, "Error", ALIGN_LEFT | VALIGN_TOP);
-        draw_wrapped(item->text, font_body, COL_FG, 76, y + 38, 620, 28,
+        ifont *body = reader_body();
+        int lh = md_line_h(body);
+        draw_wrapped(item->text, body, COL_FG, 76, y + 38, 620, lh,
                      y + item->height - 8);
         if (item->can_retry) {
-            int th = text_height(item->text, font_body, 620, 28);
+            int th = text_height(item->text, body, 620, lh);
             int by = y + 38 + th + 8;
             draw_button(76, by, 160, 40, "Retry");
             add_chat_zone(CZ_RETRY, 76, by, 160, 40, NULL, NULL, NULL, item->run_id);
@@ -4917,9 +5673,11 @@ static void draw_chat_content(chat_item *item, int y)
         DrawTextRect(76, y + 8, 600, 22,
                      item->subagent_working ? "Subagent · running" : "Subagent",
                      ALIGN_LEFT | VALIGN_TOP);
-        draw_wrapped(item->text, font_body, COL_FG, 76, y + 32, 630, 28,
+        ifont *body = reader_body();
+        int lh = md_line_h(body);
+        draw_wrapped(item->text, body, COL_FG, 76, y + 32, 630, lh,
                      y + item->height - 8);
-        int th = text_height(item->text, font_body, 630, 28);
+        int th = text_height(item->text, body, 630, lh);
         if (item->detail && item->detail[0]) {
             SetFont(font_small, COL_2);
             char dfit[240];
@@ -4941,8 +5699,13 @@ static void draw_chat_content(chat_item *item, int y)
         draw_icon(IC_LIST, 40, y + 10, 26);
         SetFont(font_small, COL_2);
         DrawTextRect(76, y + 8, 620, 22, "Plan", ALIGN_LEFT | VALIGN_TOP);
-        draw_wrapped(item->text, font_body, COL_FG, 76, y + 34, 630, 30,
-                     y + item->height - 8);
+        if (item->md) {
+            md_render(item->md, 76, y + 34, 630, 1);
+        } else {
+            ifont *body = reader_body();
+            draw_wrapped(item->text, body, COL_FG, 76, y + 34, 630,
+                         md_line_h(body), y + item->height - 8);
+        }
         return;
     }
     if (item->kind == CK_APPROVAL) {
@@ -4950,9 +5713,11 @@ static void draw_chat_content(chat_item *item, int y)
         draw_icon(IC_SHIELD, 40, y + 10, 26);
         SetFont(font_small, COL_2);
         DrawTextRect(76, y + 8, 620, 22, "Approval needed", ALIGN_LEFT | VALIGN_TOP);
-        draw_wrapped(item->text, font_small, COL_FG, 76, y + 34, 630, 26,
+        ifont *small = reader_small();
+        int lh = md_line_h(small);
+        draw_wrapped(item->text, small, COL_FG, 76, y + 34, 630, lh,
                      y + item->height - 8);
-        int th = text_height(item->text, font_small, 630, 26);
+        int th = text_height(item->text, small, 630, lh);
         int by = y + 34 + th + 8;
         for (int i = 0; i < item->option_count; i++) {
             int bx = item->option_count == 1 ? 40 : 40 + (i % 2) * 330;
@@ -4974,9 +5739,11 @@ static void draw_chat_content(chat_item *item, int y)
         draw_icon(IC_HELP, 40, y + 10, 26);
         SetFont(font_small, COL_2);
         DrawTextRect(76, y + 8, 620, 22, "Question", ALIGN_LEFT | VALIGN_TOP);
-        draw_wrapped(item->text, font_small, COL_FG, 76, y + 34, 640, 26,
+        ifont *small = reader_small();
+        int lh = md_line_h(small);
+        draw_wrapped(item->text, small, COL_FG, 76, y + 34, 640, lh,
                      y + item->height - 8);
-        int th = text_height(item->text, font_small, 640, 26);
+        int th = text_height(item->text, small, 640, lh);
         if (item->detail && item->detail[0]) {
             SetFont(font_small, COL_2);
             char dfit[320];
@@ -5006,12 +5773,15 @@ static void draw_chat_content(chat_item *item, int y)
         SetFont(font_small, COL_2);
         DrawTextRect(60, y + 4, 360, 26, "Thinking", ALIGN_LEFT | VALIGN_TOP);
         draw_icon_soft(item->expanded ? IC_CHEV_D : IC_CHEV_R, 704, y + 6, 22);
-        if (item->expanded)
-            draw_wrapped(item->text, font_small, COL_2, 60, y + 34, 650, 24,
-                         y + item->height - 6);
+        if (item->expanded) {
+            ifont *small = reader_small();
+            draw_wrapped(item->text, small, COL_2, 60, y + 34, 650,
+                         md_line_h(small), y + item->height - 6);
+        }
         return;
     }
-    draw_wrapped(item->text, font_small, COL_2, 32, y + 6, w - 64, 24,
+    ifont *small = reader_small();
+    draw_wrapped(item->text, small, COL_2, 32, y + 6, w - 64, md_line_h(small),
                  y + item->height);
 }
 
@@ -5168,16 +5938,17 @@ static void draw_thread(void)
     const char *hint = chat_sending ? "Sending..."
                         : chat_state == 2 ? "Reply is not available"
                                           : "Write a reply...";
-    SetFont(font_body, COL_2);
-    DrawTextRect(80, COMPOSER_Y + (COMPOSER_H - font_body->height) / 2,
-                 composer_w - 70, font_body->height, hint, ALIGN_LEFT | VALIGN_TOP);
+    ifont *composer_font = reader_body();
+    SetFont(composer_font, COL_2);
+    DrawTextRect(80, COMPOSER_Y + (COMPOSER_H - composer_font->height) / 2,
+                 composer_w - 70, composer_font->height, hint, ALIGN_LEFT | VALIGN_TOP);
 
     if (show_stop) {
         draw_round_rect(606, COMPOSER_Y, 128, COMPOSER_H, 12);
         draw_icon(IC_STOP, 618, COMPOSER_Y + 15, 26);
-        SetFont(font_body, COL_FG);
-        DrawTextRect(650, COMPOSER_Y + (COMPOSER_H - font_body->height) / 2, 80,
-                     font_body->height, "Stop", ALIGN_LEFT | VALIGN_TOP);
+        SetFont(composer_font, COL_FG);
+        DrawTextRect(650, COMPOSER_Y + (COMPOSER_H - composer_font->height) / 2, 80,
+                     composer_font->height, "Stop", ALIGN_LEFT | VALIGN_TOP);
         add_chat_zone(CZ_STOP, 606, COMPOSER_Y, 128, COMPOSER_H, NULL, NULL, NULL,
                       active_run_id);
     }
@@ -5738,6 +6509,8 @@ static const char *status_text(void)
         return "T3 Connect machines";
     case ST_SETTINGS:
         return "Settings";
+    case ST_FONTSIZE:
+        return "Text size";
     case ST_PROJECTS:
         return "Projects";
     case ST_THREAD:
@@ -5848,6 +6621,61 @@ static void draw_refresh(void)
     FullUpdate();
 }
 
+static const char *font_size_name(int size)
+{
+    if (size == 0)
+        return "Small";
+    if (size == 2)
+        return "Large";
+    return "Normal";
+}
+
+static int font_row_y[3];
+
+static void draw_fontsize(void)
+{
+    int w = ScreenWidth();
+    clear_canvas();
+    draw_icon(IC_ARROW_LEFT, 24, 24, 40);
+    SetFont(font_title, COL_FG);
+    DrawTextRect(84, 20, 500, 56, "Text size", ALIGN_LEFT | VALIGN_TOP);
+    SetFont(font_small, COL_2);
+    DrawTextRect(30, 96, 700, 26, "This changes the transcript and the reply row.",
+                 ALIGN_LEFT | VALIGN_TOP);
+
+    for (int i = 0; i < 3; i++) {
+        int y = 150 + i * 66;
+        font_row_y[i] = y;
+        draw_round_rect(24, y, 710, 56, 10);
+        SetFont(font_body, COL_FG);
+        DrawTextRect(44, y + 12, 400, 32, font_size_name(i), ALIGN_LEFT | VALIGN_TOP);
+        if (app.font_size == i)
+            draw_icon(IC_CHECK, 690, y + 15, 26);
+    }
+
+    SetFont(font_status, COL_2);
+    DrawTextRect(30, 370, 400, 40, "Preview", ALIGN_LEFT | VALIGN_TOP);
+    draw_round_rect(24, 412, 710, 230, 12);
+    ifont *body = reader_body();
+    int lh = md_line_h(body);
+    SetFont(body, COL_FG);
+    draw_wrapped("The quick brown fox.", body, COL_FG, 44, 432, 660, lh, 500);
+    int code_y = 476;
+    draw_round_rect(44, code_y, 650, 62, 6);
+    SetFont(reader_mono(), COL_FG);
+    DrawTextRect(56, code_y + 10, 620, 40, "const answer = 42;", ALIGN_LEFT | VALIGN_TOP);
+    SetFont(body, COL_FG);
+    DrawTextRect(44, 550, 660, 40, "1. Read the list", ALIGN_LEFT | VALIGN_TOP);
+    SetFont(reader_small(), COL_2);
+    DrawTextRect(44, 600, 660, 40, "The same size applies to code and lists.",
+                 ALIGN_LEFT | VALIGN_TOP);
+
+    SetFont(font_small, COL_2);
+    DrawTextRect(30, 984, w - 60, 24, "Tap a size. The reader saves it.",
+                 ALIGN_LEFT | VALIGN_TOP);
+    FullUpdate();
+}
+
 static void draw_settings(void)
 {
     int w = ScreenWidth();
@@ -5866,9 +6694,9 @@ static void draw_settings(void)
     settings_row(306, "Status",
                  app.threads_loaded ? "Connected" : (app.token[0] ? "Ready" : "Not paired"));
 
-    draw_button(24, 380, 710, 64, "Test connection");
-    draw_button(24, 456, 710, 64, "Pair with link");
-    draw_button(24, 532, 710, 64,
+    draw_button(24, 372, 710, 56, "Test connection");
+    draw_button(24, 436, 710, 56, "Pair with link");
+    draw_button(24, 500, 710, 56,
                 app.clerk_token[0] ? "T3 Connect machines" : "T3 Connect sign-in");
     char rl[80];
     int rms = app.refresh_ms > 0 ? app.refresh_ms : 5000;
@@ -5878,19 +6706,22 @@ static void draw_settings(void)
         snprintf(rl, sizeof(rl), "Fallback refresh: %d s", rms / 1000);
     else
         snprintf(rl, sizeof(rl), "Fallback refresh: %d ms", rms);
-    draw_button(24, 608, 710, 64, rl);
+    draw_button(24, 564, 710, 56, rl);
+    char fl[80];
+    snprintf(fl, sizeof(fl), "Text size: %s", font_size_name(app.font_size));
+    draw_button(24, 628, 710, 56, fl);
 
     SetFont(font_status, COL_2);
-    DrawTextRect(30, 686, 400, 40, "Machine", ALIGN_LEFT | VALIGN_TOP);
-    draw_round_rect(24, 730, 710, 150, 12);
-    settings_row(750, "Machine", app.label[0] ? app.label : "unknown");
-    settings_row(794, "Environment",
+    DrawTextRect(30, 696, 400, 40, "Machine", ALIGN_LEFT | VALIGN_TOP);
+    draw_round_rect(24, 734, 710, 150, 12);
+    settings_row(752, "Machine", app.label[0] ? app.label : "unknown");
+    settings_row(792, "Environment",
                  app.environment_id[0] ? app.environment_id : "unknown");
-    settings_row(838, "Version", app.version[0] ? app.version : "unknown");
+    settings_row(832, "Version", app.version[0] ? app.version : "unknown");
 
-    draw_button(24, 900, 710, 64, "Refresh threads");
+    draw_button(24, 896, 710, 56, "Refresh threads");
     SetFont(font_small, COL_2);
-    DrawTextRect(30, 984, w - 60, 24, "Home = exit", ALIGN_LEFT | VALIGN_TOP);
+    DrawTextRect(30, 968, w - 60, 24, "Home = exit", ALIGN_LEFT | VALIGN_TOP);
     FullUpdate();
 }
 
@@ -5925,6 +6756,10 @@ static void draw_all(void)
     }
     if (app.status == ST_REFRESH) {
         draw_refresh();
+        return;
+    }
+    if (app.status == ST_FONTSIZE) {
+        draw_fontsize();
         return;
     }
     if (app.status == ST_ACTIONS) {
@@ -6307,6 +7142,21 @@ static void handle_touch(int x, int y)
         }
         return;
     }
+    if (app.status == ST_FONTSIZE) {
+        if (inside(x, y, 24, 16, 70, 64)) {
+            app.status = ST_SETTINGS;
+            redraw();
+            return;
+        }
+        for (int i = 0; i < 3; i++) {
+            if (inside(x, y, 24, font_row_y[i], 710, 56)) {
+                set_font_size(i);
+                redraw();
+                return;
+            }
+        }
+        return;
+    }
     if (app.status == ST_SETTINGS) {
         if (inside(x, y, 24, 16, 70, 64)) {
             app.status = app.threads_loaded ? ST_CONNECTED
@@ -6316,30 +7166,35 @@ static void handle_touch(int x, int y)
             redraw();
             return;
         }
-        if (inside(x, y, 24, 380, 710, 64)) {
+        if (inside(x, y, 24, 372, 710, 56)) {
             redraw();
             connect_now();
             config_save();
             redraw();
             return;
         }
-        if (inside(x, y, 24, 456, 710, 64)) {
+        if (inside(x, y, 24, 436, 710, 56)) {
             open_pair_keyboard();
             return;
         }
-        if (inside(x, y, 24, 532, 710, 64)) {
+        if (inside(x, y, 24, 500, 710, 56)) {
             if (app.clerk_token[0])
                 fetch_relay_envs();
             else
                 start_device_login();
             return;
         }
-        if (inside(x, y, 24, 608, 710, 64)) {
+        if (inside(x, y, 24, 564, 710, 56)) {
             app.status = ST_REFRESH;
             redraw();
             return;
         }
-        if (inside(x, y, 24, 900, 710, 64)) {
+        if (inside(x, y, 24, 628, 710, 56)) {
+            app.status = ST_FONTSIZE;
+            redraw();
+            return;
+        }
+        if (inside(x, y, 24, 896, 710, 56)) {
             fetch_threads();
             app.status = ST_CONNECTED;
             redraw();
@@ -6471,13 +7326,14 @@ static int main_handler(int type, int par1, int par2)
         /* Use the full 758x1024 panel, or later full updates shift by 70px. */
         SetPanelType(PANEL_DISABLED);
         palette_update();
+        config_load();
         font_title = OpenFont(DEFAULTFONTB, 40, 1);
         font_status = OpenFont(DEFAULTFONTB, 32, 1);
         font_body = OpenFont(DEFAULTFONT, 22, 1);
         font_small = OpenFont(DEFAULTFONT, 17, 1);
+        reader_fonts_open();
         load_icon();
         load_icons();
-        config_load();
         SetWeakTimer("refreshtick", refresh_tick, 60000);
         SetWeakTimer("threadrefresh", thread_refresh_tick, app.refresh_ms > 0 ? app.refresh_ms : 5000);
         SetWeakTimer("notifypoll", notify_poll, 500);
@@ -6598,6 +7454,7 @@ static int main_handler(int type, int par1, int par2)
     case EVT_EXIT:
         stream_gen++;
         watch_gen++;
+        reader_fonts_close();
         if (font_title)
             CloseFont(font_title);
         if (font_status)

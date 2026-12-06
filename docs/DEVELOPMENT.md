@@ -137,6 +137,26 @@ as the head and the rest as skipped. The head height includes the children
 only when expanded. The transcript opens on the last five non-work messages.
 **Load older messages** moves the window back by ten items.
 
+### Markdown rendering and text size
+
+A user or assistant message is parsed once, when the transcript arrives.
+`md_parse()` builds a list of blocks: paragraph, heading, bullet, number,
+quote, fenced code and blank. Each text block holds inline words with normal,
+bold, italic or code style. `md_render()` uses one loop to measure and draw a
+block, so the height always matches the drawing. This keeps the last-five
+window, work groups and image thumbnails correct.
+
+A fenced block is drawn in a bordered box. The reader uses the default
+monospace font when the firmware has one. A long code line wraps inside the
+box, and the continuation line is indented. Inline text never shows the raw
+`#`, `**`, backtick or `[text](url)` form. A link shows only its text.
+
+The text size setting changes the reading fonts, not the app buttons and
+labels. `reader_fonts_open()` builds the transcript, small, bold, italic,
+monospace and heading fonts from `font_size`. The values are 0 Small, 1 Normal
+and 2 Large. **Settings → Text size** saves the value in `config.json` as
+`font_size`. The composer uses the same reading font.
+
 ### Live updates use WebSocket
 
 The app subscribes to `orchestration.subscribeThread` while a thread is open.

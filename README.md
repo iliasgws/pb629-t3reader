@@ -70,6 +70,12 @@ The app also has its own icon in the reader's app library:
 - Open a thread from a card or a settled row. The list scroll position is kept.
 - Show the real transcript: user messages, assistant messages, tool calls,
   file edits, errors and notices. Long text wraps.
+- Read assistant messages as formatted text. The reader shows headings, bullet
+  and number lists, bold, italic, inline code, links, quotes and fenced code.
+  It hides the Markdown markers and link addresses. A fenced block has a
+  border, a monospace font and wrapped lines.
+- Set the transcript and reply text size in **Settings → Text size**. The
+  choices are Small, Normal and Large. The reader saves the choice.
 - Group reasoning, commands and file edits into one **Worked for …** or
   **Used N tools** row. Tap the row to expand the details.
 - Open on the last five messages. Tap **Load older messages** for more.
