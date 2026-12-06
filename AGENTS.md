@@ -428,6 +428,18 @@ circle, and cancel when the finger moves. Read
   session token with the `t3-relay` audience. Device OAuth tokens are rejected.
   The public HTTPS route avoids the relay.
 
+## Preview the reader screen
+
+Use the project skill in `.agents/skills/pb629-preview`. Run:
+
+```sh
+./.agents/skills/pb629-preview/scripts/preview.sh
+```
+
+It starts the emulator and the web screen if needed, takes a fresh screen copy,
+and writes a house-style HTML preview in `~/pocketbook-dev/visuals/`. It prints
+the HTML path, the screenshot path and the live address.
+
 ## Documentation
 
 - `README.md`: what the app does, how to build and install.

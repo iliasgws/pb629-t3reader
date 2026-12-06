@@ -1,0 +1,105 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PocketBook Verse screen</title>
+<style>
+  * { box-sizing: border-box; }
+
+  body {
+    margin: 0;
+    font-family: var(--font-sans, ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif);
+    font-size: 16px;
+    line-height: 1.6;
+    color: var(--foreground, #1a1a1a);
+    -webkit-font-smoothing: antialiased;
+  }
+
+  .page { max-width: 960px; margin: 0; padding: 8px 0 48px; }
+
+  h1 {
+    margin: 0;
+    max-width: 28ch;
+    font-family: var(--font-serif, "Iowan Old Style", "Palatino Linotype", Palatino, Georgia, serif);
+    font-size: clamp(30px, 4.2vw, 44px);
+    font-weight: 600;
+    line-height: 1.08;
+    text-wrap: balance;
+  }
+
+  .lede { max-width: 62ch; margin: 16px 0 0; font-size: 19px; line-height: 1.5; }
+
+  .meta { margin: 14px 0 0; font-size: 13px; color: var(--muted-foreground, #6b6b6b); }
+
+  .rule { margin: 28px 0; border: 0; border-top: 1px solid var(--border, #d9d9d9); }
+
+  .screen {
+    display: block;
+    width: 100%;
+    max-width: 758px;
+    border: 1px solid var(--border, #d9d9d9);
+    border-radius: var(--radius, 8px);
+  }
+
+  .live {
+    margin: 18px 0 0;
+    font-size: 15px;
+  }
+
+  .live a { color: var(--foreground, #1a1a1a); }
+
+  .note {
+    margin: 28px 0 0;
+    padding: 16px;
+    font-size: 14px;
+    background: var(--secondary, #f2f2f2);
+    border-left: 2px solid var(--accent, var(--chart-2, #b07a3a));
+    border-radius: var(--radius, 8px);
+  }
+
+  .source {
+    margin: 28px 0 0;
+    padding-top: 16px;
+    font-size: 12px;
+    color: var(--muted-foreground, #6b6b6b);
+    border-top: 1px solid var(--border, #d9d9d9);
+  }
+
+  code {
+    font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, Consolas, monospace);
+    font-size: 0.9em;
+  }
+</style>
+</head>
+<body>
+<main class="page">
+
+  <h1>PocketBook Verse screen</h1>
+
+  <p class="lede">
+    A fresh screen copy from the PB629 emulator. Open the live address below to
+    watch the reader and tap it from a browser.
+  </p>
+
+  <p class="meta">Captured {{STAMP}}, host {{IP}}</p>
+
+  <hr class="rule">
+
+  <img class="screen" src="{{SCREENSHOT}}" alt="PocketBook Verse screen">
+
+  <p class="live"><a href="{{LIVE}}">Open the live screen</a></p>
+
+  <p class="note">
+    <strong>Limit.</strong> The screenshot is one moment. The live page keeps
+    updating, but it must be on the same network or on Tailscale.
+  </p>
+
+  <p class="source">
+    Source: <code>qmp.sh screendump</code> and <code>emu-web.py</code> on the
+    host. Screen size 758 x 1024.
+  </p>
+
+</main>
+</body>
+</html>
