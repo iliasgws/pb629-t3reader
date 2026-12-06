@@ -119,6 +119,29 @@ A hold starts on pointer down and fills a ring for 1.5 seconds. A move over 20
 pixels cancels. The ring uses a partial update, so the e-ink does not flash. A
 release after the action does not also count as a tap.
 
+### New thread launch
+
+The **New thread** row and the pen button open a project picker. Active projects
+come first. Each row shows the model that a new thread would use.
+
+The app sends `orchestration.launchThread` over the same WebSocket exchange as
+the thread commands. The call uses the real project id. It copies the model,
+runtime mode and interaction mode from the most recent thread in that project.
+If the project has no thread, it uses `defaultModelSelection` from the shell.
+The app refuses the launch when no model exists. It does not invent one.
+
+The keyboard asks for a title. The field starts with **New thread**, so the user
+can type a new title or accept it. `generateTitle` is true, so the server can
+improve the title. The workspace strategy is `{"type":"root"}`. The reader does
+not create a git worktree.
+
+The app reads the returned `threadId`. It refreshes the list and opens that
+thread. On failure it shows the server message. The launch reply for a new
+thread is about 1.5 KB, so the 64 KB reply buffer is enough.
+
+Thread ids on this server can be longer than 64 characters. Keep the id fields
+at 192 bytes. A cut id makes the transcript request answer HTTP 404.
+
 ### Chat item actions
 
 The drawing pass records button rectangles in `chat_zones`. A touch sends the
@@ -381,8 +404,11 @@ From `threads`:
 - `settledAt`
 - `snoozedUntil`
 - `updatedAt`
+- `modelSelection`
+- `runtimeMode`
+- `interactionMode`
 
-From `projects`: `id` and `title`.
+From `projects`: `id`, `title` and `defaultModelSelection`.
 
 A thread is working when `status` or `activityRunStatus` is `running`. A thread
 with the project title `No project` is a no-project thread.

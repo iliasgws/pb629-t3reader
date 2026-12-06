@@ -72,6 +72,7 @@ typedef enum {
     ST_RELAY,
     ST_SETTINGS,
     ST_PROJECTS,
+    ST_NEWPROJECT,
     ST_THREAD,
     ST_ACTIONS,
     ST_ATTACHMENT,
@@ -110,8 +111,8 @@ static int boot_checked;
 #define MAX_THREADS 80
 #define MAX_PROJECTS 80
 typedef struct {
-    char id[64];
-    char project_id[64];
+    char id[192];
+    char project_id[96];
     char title[160];
     char project[96];
     char updated[32];
@@ -123,11 +124,22 @@ typedef struct {
     int archived;
     int completed_run;
     int working;
+    char model[128];
+    char model_instance[64];
+    char model_options[1024];
+    char runtime_mode[32];
+    char interaction_mode[32];
 } thread_row;
 
 static thread_row threads[MAX_THREADS];
 static int thread_count;
-static struct { char id[64]; char title[96]; } projects[MAX_PROJECTS];
+static struct {
+    char id[96];
+    char title[96];
+    char model[128];
+    char model_instance[64];
+    char model_options[1024];
+} projects[MAX_PROJECTS];
 static int project_count;
 static int scroll_y;
 static int content_height;
@@ -145,10 +157,29 @@ static int card_h[MAX_THREADS];
 static int card_count;
 static struct {
     int y;
-    char id[64];
+    char id[96];
     char label[96];
 } proj_rows[80];
 static int proj_row_count;
+
+/* New thread flow. The project id, never a list index, selects the project. */
+static char new_project_id[96];
+static char new_project_label[96];
+static char new_title[200];
+static char new_error[240];
+static char new_model[128];
+static char new_model_instance[64];
+static char new_model_options[1024];
+static char new_runtime_mode[32];
+static char new_interaction_mode[32];
+static int new_busy;
+static int new_row_count;
+static int new_row_y[80];
+static int new_row_h[80];
+static char new_row_id[80][96];
+static int new_scroll;
+static int new_content_h;
+static int new_thread_row_y;
 
 enum {
     IC_SEARCH, IC_FOLDER, IC_PEN, IC_FUNNEL, IC_SETTINGS, IC_MONITOR,
@@ -216,7 +247,7 @@ typedef struct {
     char attach_id[120];
     char attach_name[128];
     char attach_mime[64];
-    char child_thread[120];
+    char child_thread[192];
     char subagent_title[120];
     ibitmap *thumb;
     int subagent_working;
@@ -263,7 +294,7 @@ typedef struct {
     char attach_id[120];
     char attach_name[128];
     char attach_mime[64];
-    char child_thread[120];
+    char child_thread[192];
     char child_title[120];
     int child_working;
 } chat_zone;
@@ -325,7 +356,7 @@ enum {
     ACT_SNOOZE_WEEK, ACT_SNOOZE_BACK, ACT_CANCEL, ACT_SHEET
 };
 static int sheet_thread = -1;
-static char sheet_id[80];
+static char sheet_id[192];
 static int sheet_page; /* 0 main, 1 snooze, 2 delete */
 static char sheet_error[240];
 static char sheet_rename[200];
@@ -497,6 +528,40 @@ static int json_int(const char *js, jsmntok_t *tokens, int count,
     memcpy(buf, js + tok->start, len);
     buf[len] = 0;
     return atoi(buf);
+}
+
+/* Read a string field from a raw reply. This does not need a token array. */
+static void json_field_text(const char *js, const char *key, char *out, size_t size)
+{
+    if (size)
+        out[0] = 0;
+    if (!js || !key)
+        return;
+    char pat[96];
+    snprintf(pat, sizeof(pat), "\"%s\":\"", key);
+    const char *p = strstr(js, pat);
+    if (!p)
+        return;
+    p += strlen(pat);
+    size_t o = 0;
+    while (*p && *p != '"' && o + 1 < size) {
+        if (*p == '\\') {
+            p++;
+            if (*p == 'n' || *p == 'r' || *p == 't')
+                out[o++] = ' ';
+            else if (*p == 'u' && p[1] && p[2] && p[3] && p[4])
+                out[o++] = '?';
+            else if (*p)
+                out[o++] = *p;
+            if (*p == 'u' && p[1] && p[2] && p[3] && p[4])
+                p += 4;
+        } else {
+            out[o++] = *p;
+        }
+        if (*p)
+            p++;
+    }
+    out[o] = 0;
 }
 
 static void json_token_text(const char *js, jsmntok_t *tok, char *out, size_t size)
@@ -1413,7 +1478,7 @@ static int tok_str(const char *js, jsmntok_t *t, char *out, size_t size)
 
 typedef struct {
     int gen;
-    char id[80];
+    char id[192];
     char title[160];
 } watch_job;
 
@@ -1454,7 +1519,7 @@ static int fetch_thread_working(const char *thread_id)
         for (int i = ai + 1; i < n && t[i].start < ta->end; i++) {
             if (t[i].parent != ai || t[i].type != JSMN_OBJECT)
                 continue;
-            char id[80] = "";
+            char id[192] = "";
             tok_str(body, obj_get(body, t, n, i, "id"), id, sizeof(id));
             if (strcmp(id, thread_id) != 0)
                 continue;
@@ -1581,6 +1646,43 @@ static const char *project_title(const char *id)
     return "No project";
 }
 
+/* Copy one JSON value as it appears on the wire, braces included. */
+static void copy_json_raw(const char *js, jsmntok_t *t, char *out, size_t size)
+{
+    if (size)
+        out[0] = 0;
+    if (!t)
+        return;
+    int len = t->end - t->start;
+    if (len < 0)
+        return;
+    if (len > (int)size - 1)
+        len = (int)size - 1;
+    memcpy(out, js + t->start, len);
+    out[len] = 0;
+}
+
+static void read_model_selection(const char *body, jsmntok_t *t, int n, jsmntok_t *ms,
+                                 char *model, size_t model_size,
+                                 char *instance, size_t instance_size,
+                                 char *options, size_t options_size)
+{
+    if (model_size)
+        model[0] = 0;
+    if (instance_size)
+        instance[0] = 0;
+    if (options_size)
+        options[0] = 0;
+    if (!ms || ms->type != JSMN_OBJECT)
+        return;
+    int mi = (int)(ms - t);
+    tok_str(body, obj_get(body, t, n, mi, "model"), model, model_size);
+    tok_str(body, obj_get(body, t, n, mi, "instanceId"), instance, instance_size);
+    jsmntok_t *opts = obj_get(body, t, n, mi, "options");
+    if (opts && (opts->type == JSMN_OBJECT || opts->type == JSMN_ARRAY))
+        copy_json_raw(body, opts, options, options_size);
+}
+
 static void fetch_threads(void)
 {
     if (!app.base[0] || !app.token[0])
@@ -1623,6 +1725,12 @@ static void fetch_threads(void)
             if (!tok_str(body, id, projects[project_count].id, sizeof(projects[0].id)))
                 continue;
             tok_str(body, title, projects[project_count].title, sizeof(projects[0].title));
+            read_model_selection(body, t, n, obj_get(body, t, n, i, "defaultModelSelection"),
+                                  projects[project_count].model, sizeof(projects[0].model),
+                                  projects[project_count].model_instance,
+                                  sizeof(projects[0].model_instance),
+                                  projects[project_count].model_options,
+                                  sizeof(projects[0].model_options));
             project_count++;
         }
     }
@@ -1663,6 +1771,14 @@ static void fetch_threads(void)
             tok_str(body, status, st, sizeof(st));
             tok_str(body, arun, ar, sizeof(ar));
             r->working = strcmp(st, "running") == 0 || strcmp(ar, "running") == 0;
+            read_model_selection(body, t, n, obj_get(body, t, n, i, "modelSelection"),
+                                  r->model, sizeof(r->model),
+                                  r->model_instance, sizeof(r->model_instance),
+                                  r->model_options, sizeof(r->model_options));
+            tok_str(body, obj_get(body, t, n, i, "runtimeMode"),
+                    r->runtime_mode, sizeof(r->runtime_mode));
+            tok_str(body, obj_get(body, t, n, i, "interactionMode"),
+                    r->interaction_mode, sizeof(r->interaction_mode));
             if (!tok_str(body, start, r->started, sizeof(r->started)))
                 tok_str(body, lstart, r->started, sizeof(r->started));
             copy_text(r->project, sizeof(r->project), project_title(r->project_id));
@@ -3655,6 +3771,14 @@ static void fetch_archived(void)
             tok_str(body, status, st, sizeof(st));
             tok_str(body, arun, ar, sizeof(ar));
             r->working = strcmp(st, "running") == 0 || strcmp(ar, "running") == 0;
+            read_model_selection(body, t, n, obj_get(body, t, n, i, "modelSelection"),
+                                  r->model, sizeof(r->model),
+                                  r->model_instance, sizeof(r->model_instance),
+                                  r->model_options, sizeof(r->model_options));
+            tok_str(body, obj_get(body, t, n, i, "runtimeMode"),
+                    r->runtime_mode, sizeof(r->runtime_mode));
+            tok_str(body, obj_get(body, t, n, i, "interactionMode"),
+                    r->interaction_mode, sizeof(r->interaction_mode));
             if (!tok_str(body, start, r->started, sizeof(r->started)))
                 tok_str(body, lstart, r->started, sizeof(r->started));
             copy_text(r->project, sizeof(r->project), project_title(r->project_id));
@@ -3666,23 +3790,33 @@ static void fetch_archived(void)
     free(body);
 }
 
-static int ws_run_payload(const char *payload, char *err, size_t err_size)
+static int ws_run_method(const char *tag, const char *payload, char *reply,
+                         size_t reply_cap, char *err, size_t err_size)
 {
-    size_t len = strlen(payload) + 256;
+    size_t len = strlen(payload) + strlen(tag) + 256;
     char *request = (char *)malloc(len);
-    char *reply = (char *)malloc(65536);
-    if (!request || !reply) {
-        free(request);
-        free(reply);
+    if (!request) {
         copy_text(err, err_size, "not enough memory");
         return 0;
     }
     snprintf(request, len,
              "{\"_tag\":\"Request\",\"id\":\"1\","
-             "\"tag\":\"orchestration.dispatchCommand\",\"payload\":%s,\"headers\":[]}",
-             payload);
-    int ok = ws_exchange(request, reply, 65536, err, err_size);
+             "\"tag\":\"%s\",\"payload\":%s,\"headers\":[]}",
+             tag, payload);
+    int ok = ws_exchange(request, reply, reply_cap, err, err_size);
     free(request);
+    return ok;
+}
+
+static int ws_run_payload(const char *payload, char *err, size_t err_size)
+{
+    char *reply = (char *)malloc(65536);
+    if (!reply) {
+        copy_text(err, err_size, "not enough memory");
+        return 0;
+    }
+    int ok = ws_run_method("orchestration.dispatchCommand", payload, reply,
+                           65536, err, err_size);
     free(reply);
     return ok;
 }
@@ -3723,7 +3857,7 @@ static int ws_dispatch_message(const char *thread_id, const char *text, char *me
 
 typedef struct {
     int gen;
-    char id[80];
+    char id[192];
 } stream_job;
 
 static int stream_wait_gen(int gen, int seconds)
@@ -4016,6 +4150,229 @@ static void open_thread(int index)
     fetch_transcript(cur_thread.id);
     start_watch();
     start_thread_stream();
+}
+
+/* Open a thread that the shell has not listed yet. The transcript is real. */
+static void open_thread_by_id(const char *id, const char *title, const char *project_id)
+{
+    if (!id || !id[0])
+        return;
+    watch_gen++;
+    stream_gen++;
+    memset(&cur_thread, 0, sizeof(cur_thread));
+    copy_text(cur_thread.id, sizeof(cur_thread.id), id);
+    copy_text(cur_thread.title, sizeof(cur_thread.title),
+              title && title[0] ? title : "New thread");
+    copy_text(cur_thread.project_id, sizeof(cur_thread.project_id), project_id);
+    copy_text(cur_thread.project, sizeof(cur_thread.project), project_title(project_id));
+    copy_text(cur_thread.machine, sizeof(cur_thread.machine),
+              app.label[0] ? app.label : "server");
+    cur_valid = 1;
+    thread_depth = 0;
+    list_scroll_saved = scroll_y;
+    chat_scroll = 0;
+    chat_visible_start = 0;
+    chat_latest_window = 1;
+    chat_reset_view = 1;
+    app.status = ST_THREAD;
+    fetch_transcript(cur_thread.id);
+    start_watch();
+    start_thread_stream();
+}
+
+/*
+ * Reuse the most recent thread in the project. If the project has no thread,
+ * use the default model from the shell. Never guess a model.
+ */
+static int resolve_project_model(const char *project_id)
+{
+    new_model[0] = 0;
+    new_model_instance[0] = 0;
+    new_model_options[0] = 0;
+    new_runtime_mode[0] = 0;
+    new_interaction_mode[0] = 0;
+
+    int best = -1;
+    for (int i = 0; i < thread_count; i++) {
+        if (strcmp(threads[i].project_id, project_id) != 0 || !threads[i].model[0])
+            continue;
+        if (best < 0 || strcmp(threads[i].updated, threads[best].updated) > 0)
+            best = i;
+    }
+    if (best >= 0) {
+        copy_text(new_model, sizeof(new_model), threads[best].model);
+        copy_text(new_model_instance, sizeof(new_model_instance), threads[best].model_instance);
+        copy_text(new_model_options, sizeof(new_model_options), threads[best].model_options);
+        copy_text(new_runtime_mode, sizeof(new_runtime_mode), threads[best].runtime_mode);
+        copy_text(new_interaction_mode, sizeof(new_interaction_mode),
+                  threads[best].interaction_mode);
+    } else {
+        for (int i = 0; i < project_count; i++) {
+            if (strcmp(projects[i].id, project_id) != 0)
+                continue;
+            copy_text(new_model, sizeof(new_model), projects[i].model);
+            copy_text(new_model_instance, sizeof(new_model_instance),
+                      projects[i].model_instance);
+            copy_text(new_model_options, sizeof(new_model_options), projects[i].model_options);
+            break;
+        }
+        copy_text(new_runtime_mode, sizeof(new_runtime_mode), "full-access");
+        copy_text(new_interaction_mode, sizeof(new_interaction_mode), "default");
+    }
+    return new_model[0] != 0;
+}
+
+/* The newest thread update time in a project, for picker ordering. */
+static const char *project_latest_updated(const char *project_id)
+{
+    const char *best = "";
+    for (int i = 0; i < thread_count; i++) {
+        if (strcmp(threads[i].project_id, project_id) != 0)
+            continue;
+        if (strcmp(threads[i].updated, best) > 0)
+            best = threads[i].updated;
+    }
+    return best;
+}
+
+/* The model a new thread in this project would use, for the picker label. */
+static const char *project_model_name(const char *project_id)
+{
+    int best = -1;
+    for (int i = 0; i < thread_count; i++) {
+        if (strcmp(threads[i].project_id, project_id) != 0 || !threads[i].model[0])
+            continue;
+        if (best < 0 || strcmp(threads[i].updated, threads[best].updated) > 0)
+            best = i;
+    }
+    if (best >= 0)
+        return threads[best].model;
+    for (int i = 0; i < project_count; i++)
+        if (strcmp(projects[i].id, project_id) == 0)
+            return projects[i].model;
+    return "";
+}
+
+static void launch_new_thread(void)
+{
+    if (!new_project_id[0] || !new_title[0])
+        return;
+    if (!resolve_project_model(new_project_id)) {
+        copy_text(new_error, sizeof(new_error),
+                  "This project has no model. Set a default model in T3 Code first.");
+        redraw();
+        return;
+    }
+
+    char esc_title[1400], esc_pid[200], esc_inst[200], esc_model[420];
+    json_escape(new_title, esc_title, sizeof(esc_title));
+    json_escape(new_project_id, esc_pid, sizeof(esc_pid));
+    json_escape(new_model_instance, esc_inst, sizeof(esc_inst));
+    json_escape(new_model, esc_model, sizeof(esc_model));
+
+    char options[1200];
+    options[0] = 0;
+    if (new_model_options[0])
+        snprintf(options, sizeof(options), ",\"options\":%s", new_model_options);
+
+    char command_id[40];
+    make_uuid(command_id);
+    char payload[4096];
+    snprintf(payload, sizeof(payload),
+             "{\"commandId\":\"%s\",\"creationSource\":\"mobile\","
+             "\"projectId\":\"%s\",\"title\":\"%s\",\"generateTitle\":true,"
+             "\"modelSelection\":{\"instanceId\":\"%s\",\"model\":\"%s\"%s},"
+             "\"runtimeMode\":\"%s\",\"interactionMode\":\"%s\","
+             "\"workspaceStrategy\":{\"type\":\"root\"}}",
+             command_id, esc_pid, esc_title, esc_inst, esc_model, options,
+             new_runtime_mode[0] ? new_runtime_mode : "full-access",
+             new_interaction_mode[0] ? new_interaction_mode : "default");
+
+    new_busy = 1;
+    new_error[0] = 0;
+    redraw();
+
+    char reply[65536];
+    char err[240] = "";
+    int ok = ws_run_method("orchestration.launchThread", payload, reply,
+                           sizeof(reply), err, sizeof(err));
+    new_busy = 0;
+    if (!ok) {
+        copy_text(new_error, sizeof(new_error), err);
+        app.status = ST_NEWPROJECT;
+        redraw();
+        return;
+    }
+
+    if (!strstr(reply, "\"Success\"")) {
+        char server_msg[200];
+        json_field_text(reply, "message", server_msg, sizeof(server_msg));
+        if (!server_msg[0])
+            copy_text(server_msg, sizeof(server_msg), "The server refused the new thread.");
+        snprintf(new_error, sizeof(new_error), "%s", server_msg);
+        app.status = ST_NEWPROJECT;
+        redraw();
+        return;
+    }
+
+    char new_id[192];
+    json_field_text(reply, "threadId", new_id, sizeof(new_id));
+    if (!new_id[0]) {
+        copy_text(new_error, sizeof(new_error),
+                  "The server started no thread. Check the T3 Code server.");
+        app.status = ST_NEWPROJECT;
+        redraw();
+        return;
+    }
+
+    fetch_threads();
+    for (int i = 0; i < thread_count; i++) {
+        if (strcmp(threads[i].id, new_id) == 0) {
+            open_thread(i);
+            return;
+        }
+    }
+    open_thread_by_id(new_id, new_title, new_project_id);
+}
+
+static int has_visible_text(const char *text)
+{
+    for (const char *p = text; p && *p; p++)
+        if (*p != ' ' && *p != '\t' && *p != '\n' && *p != '\r')
+            return 1;
+    return 0;
+}
+
+static void new_title_done(char *text)
+{
+    if (app.status != ST_NEWPROJECT || !new_project_id[0])
+        return;
+    if (!text || !has_visible_text(text)) {
+        copy_text(new_error, sizeof(new_error), "Type a title to start a thread.");
+        redraw();
+        return;
+    }
+    copy_text(new_title, sizeof(new_title), text);
+    launch_new_thread();
+}
+
+static void open_new_title_keyboard(void)
+{
+    copy_text(new_title, sizeof(new_title), "New thread");
+    new_error[0] = 0;
+    OpenKeyboard("New thread title", new_title, sizeof(new_title) - 1, 0, new_title_done);
+}
+
+static void open_new_thread_picker(void)
+{
+    new_project_id[0] = 0;
+    new_project_label[0] = 0;
+    new_title[0] = 0;
+    new_error[0] = 0;
+    new_busy = 0;
+    new_scroll = 0;
+    app.status = ST_NEWPROJECT;
+    redraw();
 }
 
 static void composer_done(char *text)
@@ -5387,7 +5744,7 @@ static int thread_matches(int i)
 
 static int measure_content(void)
 {
-    int y = 0;
+    int y = 66; /* The New thread row. */
     y += 54;
     if (sec_open[0]) {
         int n = 0;
@@ -5452,6 +5809,13 @@ static void draw_threads(void)
 
     card_count = 0;
     int y = 104 - scroll_y;
+    new_thread_row_y = y;
+    draw_round_rect(24, y, 710, 56, 10);
+    draw_icon(IC_PEN, 44, y + 10, 36);
+    SetFont(font_body, COL_FG);
+    DrawTextRect(94, y + (56 - font_body->height) / 2, 600, font_body->height,
+                 "New thread", ALIGN_LEFT | VALIGN_TOP);
+    y += 66;
     sec_y[0] = y;
     y = draw_section("Working", working, y, sec_open[0], IC_CIRCLE_DASHED);
     if (sec_open[0]) {
@@ -5618,6 +5982,87 @@ static void draw_projects(void)
     FullUpdate();
 }
 
+static void draw_new_project(void)
+{
+    clear_canvas();
+    draw_icon(IC_ARROW_LEFT, 24, 16, 40);
+    SetFont(font_title, COL_FG);
+    DrawTextRect(84, 20, 500, 56, "New thread", ALIGN_LEFT | VALIGN_TOP);
+
+    if (new_busy) {
+        char busy[200];
+        snprintf(busy, sizeof(busy), "Creating the thread in %s...",
+                 new_project_label[0] ? new_project_label : "the project");
+        SetFont(font_body, COL_2);
+        DrawTextRect(30, 92, 698, 32, busy, ALIGN_LEFT | VALIGN_TOP);
+    } else if (new_error[0]) {
+        draw_wrapped(new_error, font_small, COL_FG, 30, 92, 698, 22, 2);
+    } else {
+        SetFont(font_small, COL_2);
+        DrawTextRect(30, 92, 698, 28, "Choose a project, then type a title.",
+                     ALIGN_LEFT | VALIGN_TOP);
+    }
+
+    new_row_count = 0;
+    if (project_count == 0) {
+        SetFont(font_body, COL_2);
+        DrawTextRect(30, 170, 698, 32, "No projects on the server.", ALIGN_LEFT | VALIGN_TOP);
+        new_content_h = 900;
+        FullUpdate();
+        return;
+    }
+
+    int y = 170 - new_scroll;
+    int order[MAX_PROJECTS];
+    int order_count = 0;
+    for (int i = 0; i < project_count; i++) {
+        const char *when = project_latest_updated(projects[i].id);
+        int pos = order_count;
+        while (pos > 0) {
+            const char *prev = project_latest_updated(projects[order[pos - 1]].id);
+            if (strcmp(prev, when) >= 0)
+                break;
+            order[pos] = order[pos - 1];
+            pos--;
+        }
+        order[pos] = i;
+        order_count++;
+    }
+    for (int k = 0; k < order_count; k++) {
+        int i = order[k];
+        int row_h = 76;
+        if (y > 90 && y < 950 && new_row_count < 80) {
+            draw_round_rect(24, y, 710, row_h, 10);
+            SetFont(font_body, COL_FG);
+            char fit[120];
+            fit_text(projects[i].title, 640, fit, sizeof(fit));
+            DrawTextRect(44, y + 10, 640, 30, fit, ALIGN_LEFT | VALIGN_TOP);
+            const char *model = project_model_name(projects[i].id);
+            SetFont(font_small, COL_2);
+            char mfit[120], mshort[120];
+            snprintf(mfit, sizeof(mfit), "Model: %s", model[0] ? model : "no default model");
+            fit_text(mfit, 620, mshort, sizeof(mshort));
+            DrawTextRect(44, y + 44, 620, 24, mshort, ALIGN_LEFT | VALIGN_TOP);
+            draw_icon_soft(IC_CHEV_R, 700, y + 22, 26);
+            new_row_y[new_row_count] = y;
+            new_row_h[new_row_count] = row_h;
+            copy_text(new_row_id[new_row_count], sizeof(new_row_id[0]), projects[i].id);
+            new_row_count++;
+        }
+        y += row_h + 4;
+    }
+    new_content_h = 170 + project_count * 80;
+
+    int max_scroll = new_content_h - 900;
+    if (max_scroll < 0)
+        max_scroll = 0;
+    if (new_scroll > max_scroll)
+        new_scroll = max_scroll;
+    if (new_scroll < 0)
+        new_scroll = 0;
+    FullUpdate();
+}
+
 static void refresh_threads(void)
 {
     FillArea(0, 96, ScreenWidth(), 44, COL_BG);
@@ -5740,6 +6185,8 @@ static const char *status_text(void)
         return "Settings";
     case ST_PROJECTS:
         return "Projects";
+    case ST_NEWPROJECT:
+        return "New thread";
     case ST_THREAD:
         return "Thread";
     case ST_ACTIONS:
@@ -5937,6 +6384,10 @@ static void draw_all(void)
     }
     if (app.status == ST_PROJECTS) {
         draw_projects();
+        return;
+    }
+    if (app.status == ST_NEWPROJECT) {
+        draw_new_project();
         return;
     }
     if (app.status == ST_SETTINGS) {
@@ -6150,6 +6601,38 @@ static void handle_touch(int x, int y)
         }
         return;
     }
+    if (app.status == ST_NEWPROJECT) {
+        if (inside(x, y, 24, 16, 70, 64)) {
+            app.status = ST_CONNECTED;
+            redraw();
+            return;
+        }
+        if (new_busy)
+            return;
+        for (int i = 0; i < new_row_count; i++) {
+            if (!inside(x, y, 24, new_row_y[i], 710, new_row_h[i]))
+                continue;
+            const char *pid = new_row_id[i];
+            if (!pid[0])
+                return;
+            copy_text(new_project_id, sizeof(new_project_id), pid);
+            for (int j = 0; j < project_count; j++)
+                if (strcmp(projects[j].id, pid) == 0) {
+                    copy_text(new_project_label, sizeof(new_project_label), projects[j].title);
+                    break;
+                }
+            if (!resolve_project_model(new_project_id)) {
+                copy_text(new_error, sizeof(new_error),
+                          "This project has no model. Set a default model in T3 Code first.");
+                redraw();
+                return;
+            }
+            new_error[0] = 0;
+            open_new_title_keyboard();
+            return;
+        }
+        return;
+    }
     if (app.status == ST_ATTACHMENT) {
         if (inside(x, y, 16, 16, 70, 64)) {
             attachment_zoom = 0;
@@ -6357,6 +6840,10 @@ static void handle_touch(int x, int y)
             redraw();
             return;
         }
+        if (inside(x, y, 574, 32, 36, 36)) {
+            open_new_thread_picker();
+            return;
+        }
         if (inside(x, y, 636, 32, 36, 36)) {
             refresh_threads();
             return;
@@ -6364,6 +6851,11 @@ static void handle_touch(int x, int y)
         if (inside(x, y, 698, 32, 36, 36)) {
             app.status = ST_SETTINGS;
             redraw();
+            return;
+        }
+        if (new_thread_row_y >= 90 && new_thread_row_y < 940 &&
+            inside(x, y, 24, new_thread_row_y, 710, 56)) {
+            open_new_thread_picker();
             return;
         }
         if (x >= 738 && content_height > 900) {
@@ -6504,7 +6996,7 @@ static int main_handler(int type, int par1, int par2)
 
     case EVT_POINTERDOWN:
         if ((app.status == ST_CONNECTED && app.threads_loaded) ||
-            app.status == ST_THREAD) {
+            app.status == ST_NEWPROJECT || app.status == ST_THREAD) {
             drag_y = par2;
             touch_last_y = par2;
             touch_moved = 0;
@@ -6560,6 +7052,22 @@ static int main_handler(int type, int par1, int par2)
                     scroll_y = max_scroll;
                 if (scroll_y < 0)
                     scroll_y = 0;
+                redraw();
+                return 1;
+            }
+        }
+        if (app.status == ST_NEWPROJECT && drag_y >= 0) {
+            int dy = drag_y - up_y;
+            drag_y = -1;
+            if (dy > 24 || dy < -24) {
+                int max_scroll = new_content_h - 900;
+                if (max_scroll < 0)
+                    max_scroll = 0;
+                new_scroll += dy;
+                if (new_scroll > max_scroll)
+                    new_scroll = max_scroll;
+                if (new_scroll < 0)
+                    new_scroll = 0;
                 redraw();
                 return 1;
             }
